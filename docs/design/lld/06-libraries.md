@@ -1,12 +1,16 @@
 # 6. Libraries
 
 How Rust provider tooling obtains declarations before checking and how the native writer binds the published external rows.
+See [native bindings](06b-runtime-roles.md) for address operations and evidence.
+See [native identities and omitted methods](06c-rustdoc.md) for publication of checked native members.
 
 ## 1. Files
 
 | File | Owns | Excludes |
 | --- | --- | --- |
 | `libraries/tool` | locked Cargo metadata, compiler identity, rustdoc and signature cache I/O | reading the answer |
+| `libraries/workspace.rs` | inherited Cargo inputs and runtime dependency of the native probe | selecting dependencies |
+| `libraries/markers` | imported macro identity, sites, arguments and Rust path | checking source placement |
 | `libraries/bytes` | an input of the shared compiler from the content of a file | |
 | `libraries/json` | the form in which `cargo` and `rustdoc` answer | what the fields mean |
 | `libraries/cargo` | from a name to a crate, its version, its features and its folder | types |
@@ -24,7 +28,7 @@ How Rust provider tooling obtains declarations before checking and how the nativ
 | `src/emit/adapters/foreign` | the call with its conversions | choosing |
 | `src/emit/adapters/callback` | a function value as a closure of Rust | |
 
-`tool` is the only file outside of the language. It has one native file for Node, which is used while this repository is built, and one for Rust, which is in the finished command.
+`tool.mjs` and `bytes.mjs` serve the Node bootstrap. The Rust command uses `tool.rs` with `workspace.rs`.
 
 ## 2. Finding
 
@@ -34,7 +38,7 @@ How Rust provider tooling obtains declarations before checking and how the nativ
 - **Several versions.** Cargo can build two versions of one crate. A package gets the one that its own `Cargo.toml` names, and their types are different types, as for Rust.
 - The shared npm reader resolves Tsonic libraries through the importing package's `package.json` and `node_modules`. The import name comes from the selected package's `tsonic.json`. Preserve the npm instance even if a Cargo package has the same name. Pure Tsonic code needs no Cargo dependency.
 - A package with native Rust code ships its own `Cargo.toml` and Rust sources inside that npm package. For each such library used by the application, the user supplies a direct Cargo path dependency on the selected folder. Match the resolved path to that npm instance, including nested installs and workspace links. Use the dependency alias Cargo resolves in emitted paths. Cargo brings along the crate's native dependencies.
-- For a missing or mismatched path, give RUST_LINK at the declaration with the exact command for the selected package. For example, `cargo add --path node_modules/@tsonic/node-rust`. Use the shared command quoting for the actual relative path. Include an explicit alias when two instances need different names. Preserve the project manifest. A clean checkout supports metadata after `npm install` with a prepared Cargo lock and cache, before emission.
+- For a missing or mismatched path, give RUST_LINK at the declaration with the exact command for the selected package. For example, `cargo add --path node_modules/@tsonic/platform-rust`. Use the shared command quoting for the actual relative path. Include an explicit alias when two instances need different names. Preserve the project manifest. A clean checkout supports metadata after `npm install` with a prepared Cargo lock and cache, before emission.
 
 ## 3. Reading
 
@@ -47,6 +51,15 @@ alone needs no Rustdoc. For an imported Rust declaration `describe` reads
 the library, and for a reached native link `emit` reads that module.
 Both `check` and `build` obtain the signatures themselves, on demand.
 Neither compiles the generated program.
+
+Before inspection, the reader checks the toolchain once per working
+folder. `toolVersion(folder, name)` in both hosts returns the output of
+`-V` for rustc, rustdoc or cargo, empty on failure. Honor RUSTC for
+rustc. Keep the minimum and version comparison in `libraries/cargo`.
+Reading standard library metadata needs the compiler identity. For a
+crate or native file also require Cargo and Rustdoc. The actual signature
+format remains a separate check on the document. Do not cache failures
+or let a probe for a different folder satisfy the check.
 
 **Trust.** Reading a valid metadata document consumes data. Producing or refreshing Rustdoc JSON can run dependency build scripts and procedural macros with the user’s permissions, even during check. For `import { f } from "pkg"` a cold Rust binding may run `cargo rustdoc` before generating `pkg::f()`. Locked offline resolution and a separate cache do not isolate this execution. Require trusted inputs. Show the risk in command help and the handbook.
 
@@ -65,7 +78,10 @@ Neither compiles the generated program.
   format, Rust compiler build, target, features, dependency graph,
   configuration, source and native inputs. Compare contents, including
   path dependencies and inputs to generated declarations. Include build
-  conditions and relevant environment. An unaccounted input precludes reuse.
+  conditions and relevant environment. On both snapshots include Cargo home
+  and each `.cargo/config` and `.cargo/config.toml` from the canonical invocation
+  directory through its ancestors. Register each existing file, including
+  a member's own configuration below the workspace root. An unaccounted input precludes reuse.
   Keep independent entries for distinct instances. A change invalidates the
   answer and its dependents. Publish an entry only after a successful read
   and a second check that its inputs still match.
@@ -107,6 +123,10 @@ Rust checks the generated calls. An incorrect lifetime or ownership description 
 - Retain the Rust path in the provider binding even when a source declaration uses an adapted spelling. Escape Rust keywords with `r#` where available.
 - An id is the crate with its version, the path, the owner with its impl, and the name. Rust has no overloads. If one function becomes several declarations, the id has the types that were chosen as well.
 
+Keep the public path of each named type used by a translated form. A compound form carries its component paths. A published bound contributes the trait it names. Follow these paths from accepted declarations, including fields, methods and associated requirements. Resolve a same-module name in the same selection and request an external type at its public home. Respect reexports. An unrelated type with the same short name does not satisfy this dependency. A rejected member contributes no requests.
+
+A native bound discharged by conversion, the error side of a converted Result and the implementation details of a Rust type do not declare Tsonic types. Never collect dependencies by walking all Rustdoc children of a selected item. Keep the full Rust proof for a conversion in the reader and link.
+
 ## 5. Forms
 
 | Rust | Tsonic | Conversion |
@@ -114,13 +134,13 @@ Rust checks the generated calls. An incorrect lifetime or ownership description 
 | `i8` … `u64`, `f32`, `f64`, `bool` | the same types | none |
 | `tsonic_runtime::F16`, `tsonic_runtime::BF16` | `float16`, `bfloat16` | none. A plain `u16` remains `uint16`. |
 | `usize`, `isize` | `uint64`, `int64` including owned containers | `as` on these 64-bit hosts. No borrowed converted storage. |
-| `char` as a result | `uint32` | `as` |
+| `char` as input or result | `char` | identity |
 | `&str` | `string` for read input or declared value result | `text.as_str()` or `Text::from(x)` |
 | `String` | `string` | a copy of the bytes, since a text has a count beside them |
-| `Text`, `Position`, `Failure`, `Unknown` of `tsonic_runtime` | `string`, `Position`, `Error`, `Unknown` | none |
+| `Text`, `Failure` of `tsonic_runtime` | `string`, `Error` | preserve the backing and failure identity |
 | `Vec<T>`, `[T; N]`, `Option<T>` | `T[]`, `T[N]`, `T \| null` | Move compatible storage. For an owned conversion rebuild the same shape element by element. Never reinterpret a borrowed container with converted elements. |
 | `&[T]`, `&mut [T]` | `Slice<T>`, `mut<Slice<T>>` | none. Left out if `T` has a conversion. |
-| `&T`, `&mut T`, `T` as an input | read, `mut<T>`, `owned<T>` | a reference for this call |
+| `&T`, `&mut T`, `T` as an input | read, `mut<T>`, read for a proven Plain and Copy value as in part 6C §10, otherwise `owned<T>` | a reference for this call, one Rust copy for a plain by-value input |
 | `&'a T`, `&'a mut T` results | `borrow<T, x>`, `mut<T, x>` from the declared origins | Preserve the location for Change or refuse there. Only a declared read by value may copy a number or text. |
 | `Option<&T>` | a nullable read with the declared sources | Preserve the source when present. A value copy requires an explicit value contract. Never copy to hide an absent origin. |
 | `Result<T, E>` | `T`, `fails yes` | section 7 |
@@ -133,12 +153,12 @@ Rust checks the generated calls. An incorrect lifetime or ownership description 
 | `const` with a value of a scalar or a text | a constant | |
 | other `const`, `static` | a function that reads it | |
 | `Box<T>`, `Rc<T>`, `Arc<T>`, `Cow<T>` with a type of a crate inside | a class of this library with its own functions | none |
-| everything else: `dyn Trait` with a trait that has no form, raw pointers, generic associated types, a callable macro | left out, with this reason | |
+| everything else: `dyn Trait` with a trait that has no form, raw pointers without [checked facts](06a-foreign-calls.md), generic associated types, a callable macro | left out, with this reason | |
 
 **Classes.** A struct with only private fields is an `owner` with `release platform`. A struct that Rust can copy (`Copy`) is a `value`. If all of its fields are public, they are described. A struct with public fields that is not `Copy` is an `owner`, whose fields are read and written by functions that `foreign` writes in place.
 
 - **No class of a crate is a `handle` by itself.** That two clones name the same object is not in any signature. A native file can say so in its rules.
-- **`Clone`** is a method `clone()`. `Copyable` would say that the copy is independent, and Rust does not state that.
+- **Rust `Clone`** supplies a method `clone()`. It cannot establish Tsonic’s `Clone` guarantee of an independent copy.
 - **Private fields** of the description say what the value contains: a field `T[]` for each type parameter, and a loan for each lifetime.
 - **An enum without data** is a class with constants. **An enum with data** is a union with a class for each case, and `#[non_exhaustive]` makes it an `owner` without cases.
 - Keep trait methods with distinct generic arity or translated inputs. Omit methods reached only through Deref.
@@ -154,6 +174,8 @@ Rust checks the generated calls. An incorrect lifetime or ownership description 
 | `Into<f64>`, `Into<i64>` and the others | this type |
 | `IntoIterator<Item = T>` | `owned<T[]>` |
 | `Into<Option<T>>` | `T \| null` |
+
+Each input parameter constrained by `AsRef<Path>` takes its own read-only string. Let Rust infer the type parameter from the borrowed `&str` at that position. A call to `std::fs::rename<P, Q>` uses the two path conversions in source order. Its `std::io::Result<()>` becomes a fallible void result with the original error route. Never pass `P`, `Q`, `Path` or the Rust error type to the caller as a type argument or a source dependency.
 
 A Rust `Send` or `Sync` bound needs the corresponding positive
 `Program.sendable` or `Program.shareable` proof for the closed argument.
@@ -174,20 +196,24 @@ This table describes Rust provider discovery before checking. It is not input to
 
 | Fact | From |
 | --- | --- |
-| `requires` | `nothing` for a safe function. For an `unsafe fn` a text with the part "Safety" of its documentation. The program acknowledges it locally. Without complete evidence, name the operation and the obligation to uphold its safety contract including any retained values and later uses. Keep the documented conditions. This cannot substitute for a missing loan or callback proof. |
+| `requires` | `nothing` for a safe function. For an `unsafe fn` retain the Safety section, including every thread condition, for local acknowledgement by the caller. Without complete evidence, name the operation and the obligation to uphold its safety contract on the calling thread, including any retained values and later uses. Keep the documented conditions. This cannot substitute for a missing loan or callback proof. |
 | `fails` | `yes` for `Result`, otherwise `no`. A panic is no error: it ends the program. |
 | `ends` | `no` for the result `!` |
-| `writes` | `&mut`: `replace` after success, and after an error if the function can fail |
+| `writes` | Omit the ordinary mutable input fact. Shared part 14 supplies `contents` for `&mut [T]` and `replace` for other `&mut T` on each possible exit. A field setter states `contents` for the receiver. |
 | `keeps` of an owned input | `yes` unless a stronger contract rules out retention |
 | `escapes` of a loan | `lifetimes`: `no` if its lifetime stands in nothing else; `result` if it stands in the result. If it stands in another input or the receiver, or is `'static`, the function is left out. A lifetime with a bound counts as those that it outlives. |
-| `thread` | `any` where justified by the platform contract. Keep thread affinity independent of `Send`. Missing evidence in a source declaration gives EXTERNAL02. Preserve an unsupported requirement in a crate description for LINK10 at use. |
+| `thread` | In libraries/links.ts give every automatically imported Rust function item, field and value operation `any`. In libraries/overloads.ts keep each thread condition with the safety premise. Check Send, Sync and lifetimes independently. A written native declaration supplies its own thread fact. A missing one there gives EXTERNAL02. |
 | `sendable`, `shareable` | `Send`, `Sync`, which `rustdoc` gives for each struct also if the compiler has derived them: `yes`, `no`, or `if` with a bound |
 | `takes` | `any` |
 | `calls` of a function | Fn permits overlap, FnMut repeated use, FnOnce at most one. None proves timing. Use the declared contract or conservative effects, including possible retention. |
 | `accepts` | `passes` for a checked promise to return the callback failure unchanged. A native handling policy needs its own evidence. Otherwise `no`. |
 | `reenters` | `yes` unless a stronger contract rules out reentry |
 
+Use the standard library contract for safe synchronous file operations with only concrete borrowed paths or byte slices and no callback or remaining type parameter. Their closed conversions and the operations themselves invoke no user code. Check the standard crate identity and the closed signature at the provider boundary. Keep the conservative fact for arbitrary crates, open arguments and unknown effects.
+
 Neither a missing `'static` bound nor a plain result proves timing. Require evidence for retention, reentry, thread and failure propagation. Use conservative shared effects otherwise. Missing Send cannot prove same-thread invocation.
+
+[Function items](https://doc.rust-lang.org/reference/types/function-item.html) implement Send and Sync. An [unsafe function](https://doc.rust-lang.org/reference/unsafe-keyword.html) can require a particular thread even with no arguments. Only the caller can establish that the executing thread meets the documented condition. The program thread need not be the required one. An unsafe call acknowledges this obligation even inside a release that can run on another thread. This grants no right to move a thread-bound value or to extend a loan.
 
 ## 7. Links and calls
 
@@ -196,12 +222,14 @@ Use part 24 Supply over selected external applications. At each used position re
 | Checked information | Native implementation |
 | --- | --- |
 | described, unsupported, condition | honor the declared and default rules. Retain the supplied reason and site on refusal. Bind a condition to the specific native use. |
-| mayFail, executionMayFail, closeMayFail | Bind entry, delivery and explicit close separately. Native Drop supplies infallible close even when closeMayFail. If more work or an error is due, require the provider’s close binding at the call. Propagate its outcome before guarded destruction. |
+| mayFail, executionMayFail, closeMayFail | At each closed link compare the entry conversion, completion conversion and explicit close adapter with their respective effects. A conversion other than `none` can fail. The explicit adapter returns Result and can fail. Give RUST_LINK at the declaration if any phase lacks its required failure edge. Null completion uses the declared runtime value. Native Drop supplies infallible close even when closeMayFail. If more work or an error is due, require the provider’s close binding at the call. Propagate its outcome before guarded destruction. |
 | returns, independent, device | respect divergence and thread restrictions. For device-only execution use part 9. |
 | receiver and inputs | check receiver separately. Use normalWrite or failureWrite on the selected exit. None leaves storage intact, Contents permits inner changes, Replace needs a whole-value binding. |
 | retained, plain | check Rust lifetimes and actual native form. Reject an escaping temporary or incompatible plain ABI. |
 | condition, allowedValues | preserve AboveMinimum or Residual and the supplied Text, Number (decimal spelling) or Truth constraints. Do not filter the program a second time. |
 | calls and numbered places | Honor checked timing, overlap, positions, failure, thread and kernel role. Validate retained closures as below. |
+
+Give both `std::io::Result<T>` and `Result<T, std::io::Error>` the same io conversion. Distinguish entry failure from completion failure. On Err capture kind() and raw_os_error() before rendering the error once. Preserve the signed code including zero. Keep a missing code distinct from zero. Pass the cause, code and site through the host conversion of part 3 §8. The package maps the native category. Use the original checked failure route. A successful result performs no error conversion.
 
 For example, a file reader with a direct error exit can use this form.
 
@@ -209,7 +237,7 @@ For example, a file reader with a direct error exit can use this form.
 
     let text = match native(|| std::fs::read_to_string(path.as_str())) {
         Ok(value) => Text::from(value),
-        Err(error) => return Err(from_native(&error, "main.ts:3:14")),
+        Err(error) => return Err(from_io(error, "main.ts:3:14")),
     };
 
 - **A function of a trait** is written with its trait, `<File as std::io::Read>::read(&mut *file, …)`. So no `use` can change which one is called.
@@ -217,79 +245,60 @@ For example, a file reader with a direct error exit can use this form.
 - **The inputs are computed before** the call into names if one of them can fail or if it is a call. What stands inside of `native` is only the call of the crate with its conversions.
 - **Lifetimes.** Bind each native reference to the origins in the checked contract. Reborrow at the call, keep any borrowed result within those origins and materialize a pointer only for storage as in part 3. Keep native types such as `Iter<'a, i32>` parameterized over the actual loan. Never manufacture a `'static` reference from a local. If the relation cannot be expressed, leave it out with the reason, or give RUST_LINK for an incompatible declared link.
 - Hold the provider error until delivery to program code, even after an earlier observation. Use the message adapter once per part 0, Foreign results. Pass an existing Failure unchanged. Refuse a missing adapter at the use.
-- **Releases.** `native(|| drop(file))` stands where the plan releases a value of a crate.
+- **Releases.** A Rust alias cannot implement a foreign trait for a foreign type. Keep the alias for the provider type. Only an owned native resource uses the runtime's transparent `Native<T>` in generated storage. Its Release runs `native(|| drop(value))` at the checked end. Native calls borrow its field or move it. Wrap a returned owner once. Map owned vectors in place with Rust's consuming iterator and collect, including a vector of NetworkRow. Require the same allocation and no element copy. Never cast a vector. For external classes use the shared copy answer. Values with an independent copy and handles keep their native form. Rust drops each copied claim once. An external link alone creates no language release duty, including under Option or in a list.
+- **Retained items.** Rust `Drop` cannot run a checked release schedule or return a close error. At selection refuse a native class with an owned part that needs planned release. Use part 24’s owned edges on the closed class, including private fields. Check the part, never the native owner’s own guard. A borrowed part imposes no such duty. Report RUST_LINK at the first selected native call on that class, otherwise at its Type demand. No output. Test a `Deque<T>` retaining three numbered owners with a tracing hook and popping one, and a sequence whose close can fail both as `T` and in a fixed field. Allow plain numbers.
 - **Bounds.** Read selection.contents for the terminal type of each binding path and validate the actual instantiation, associated items and receiver. A generated wrapper needs its own evidence. For `f<string[]>(xs)` a consumed Vec of Text can be converted element by element. A borrowed Vec of String cannot point into a Vec of Text. Use a call-local conversion only under a checked read contract that neither retains nor returns any part of it.
 - **Threads.** Require both the source crossing proof and the native Send or Sync obligation. No blanket unsafe implementation for a source category. Transfer an owned message instead only if the provider contract admits that representation.
 
 **Panic.** A provider panic outside its contract crossing into generated code ends the process. With unwinding use a native guard that aborts on unwind around each foreign entry, callback boundary, poll and native destruction, including worker execution. Cover message extraction when converting native errors. In abort mode the process already stops. A panic caught entirely inside the provider stays there. A worker panic crossing the boundary must not be mistaken for a successful join, a language error or an absent reply. Keep ordinary Err as the declared error. `read(path)` with a native Err uses `Err(from_native(e,site))` and the selected failure route.
 
-**Function values as inputs.** `callback` writes a closure of Rust around the two words of the value:
+**Function values as inputs.** `callback` writes a closure of Rust around the typed callable:
 
     each(rows, (n) => { sum += n; });       // F: FnMut(i32) -> Result<(), Failure>, each propagates Err
 
-    native(|| each(&*rows, |n| unsafe { (f.call())(f.environment(), n) }));
+    native(|| each(&*rows, |n| f.call(n)));
 
 - The inputs of the closure get the conversions of results, and its result that of an input. Resolve Fn, FnMut and FnOnce at the conversion leaf, including a function returned by a callback or held in a transferred container. A returned native Function must bind its environment, invocation and release contracts. Use its code table. A bare Rust closure needs equivalent evidence.
-- An adapter borrowing the caller’s handle may run only during the invocation. For later calls require an owned input, permitted retention, a Rust `'static` parameter and independent backing for the actual environment, including erased loans. Check the thread and any Send or Sync requirement. Report RUST_LINK at a use missing that evidence.
+- An adapter borrowing the caller’s handle may run only during the invocation. For later calls require an owned input, permitted retention, a Rust `'static` parameter and independent backing for the actual environment, including erased loans. Keep the explicit `'static` bound of each Rust callback input in its link, including `impl Fn`, named parameters and where clauses. Check it at the selected input even if the type texts match. Rustdoc need not check function bodies. A during-only, unretained input needs no such bound. Check the thread and any Send or Sync requirement. Report RUST_LINK at a use missing that evidence.
 - Compare callback inputs by position, ignoring synthetic Rustdoc parameter names.
   When Rust supplies `String` or `Option<String>` to a read parameter,
   convert to an owned temporary and lend it only for the invocation.
   An optional loan points into the converted option, never into the body
   of its map closure. Owned parameters take the converted value instead.
-  The callback must return `Result<T, tsonic_runtime::Failure>` to carry
-  a failure across this boundary.
+  The callback carries a Tsonic failure through `Result<T, tsonic_runtime::Failure>`.
+  For an incompatible native error see part 6A §8.
 - Pass a callback failure unchanged where required. Use the exact call rule for the allowed lifetime and overlap.
 - Move an owned callback into `Held` once. The native closure may call it repeatedly as allowed. Its last owner ends it on drop and reports a failed end to the loop. For `accepts: native` the native caller receives the failure.
 - A panic in the crate while a function of the program is running ends at the `native` around the outer call. A function of the program itself never panics.
 
 ## 8. Native files
 
-Collect modules for reached native classes as well as operations before
-reading the Rust project. A type may occur only in another module's
-signature. Read classLayout for those closed types. Resolve each
-class from its declaration module, retain its trait and field mappings,
-and reject duplicate target field names with `RUST_LINK`. Unselected
-types and operations impose no native file requirement.
+The shared resolver passes the exact path of each explicit Rust source
+import to the reader. A declaration in a source module by itself gives
+no Rust path. Inspect the application module or installed crate with
+its selected Cargo features. Resolve paths, types and operations through
+the same published identities as crate imports. Retain native modules
+needed by the resulting links. Validate every selected closed layout
+against its fields, including a type reached only in a signature. Reject
+duplicate target field names with RUST_LINK. See part 7 §14 for the
+boundary between native destruction and checked release.
 
-For logical module `src/render.ts`, the defaults select `src/render.rust.ts`
-when present and otherwise `src/render.ts`. A common file and a target file
-must agree on their public form (LINK08). The rules stand beside the file
-in force as `render.rust.rules.json` or `render.rules.json`, respectively.
-The native file is `src/render.rs` in either case. The package resolver records
-its actual path in the Cargo inputs.
+A native signature can depend on a private import of a public standard
+type. Resolve that type through its selected declaration id. For each
+used dependency publish a local reference under the spelling used in
+the signature. This requires neither a new module request nor a public
+re-export. Use the same id when propagating an omitted type. Reject an
+ambiguous local spelling instead of binding an unrelated declaration.
+For example, the Command input of prepare denotes the selected
+std::process::Command regardless of import order.
 
-    // render.rules.json
-    { "half": { "fails": false, "thread": "any", "requires": "nothing",
-                "reenters": false, "inputs": [{}] } }
-
-
-    // render.ts:   export declare function half(n: int32): int32;
-    pub fn half(n: i32) -> i32 { n / 2 }
-
-- **The native files of an application** are modules of the crate of the application, compiled in place with `#[path]`. They name each other as `crate::app_views_syserror_native`, and can use every crate of `Cargo.toml`. The editor knows them as soon as the output exists.
-- **The native files of an installed library** are modules of the crate of this library. Its `Cargo.toml` names `src/native.rs` as the library. A declaration in `src/native.ts` with this same native path is implemented by the root itself. The reader inspects each reached crate once per build and indexes all requested sibling modules from that document. The root has a line for every other file:
-
-      #[path = "fs/file.rs"] pub mod fs_file;
-
-  So Cargo resolves the crates that these files need, and one copy of the library exists in a program. The output calls `node_rust::fs_file::open`. The name of the module is the path with `_`. A pure source package has no required Rust root or Cargo metadata. An optional local Cargo project for development may keep its root outside `src` to preserve P6.
-- **Features.** A library can make its larger dependencies optional, as crates do. The line of a native file that needs one then has the feature in front:
-
-      #[cfg(feature = "tls")] #[path = "tls/peer.rs"] pub mod tls_peer;
-
-  A feature always belongs to a whole native file, and this is the only form of the condition. `native` reads these lines, and `cargo metadata` gives the features that are on for the crate. Collect every reached file before reading signatures. For each dependency, report all missing features together in one RUST_LINK at the first reached declaration whose module needs a missing feature, with one Cargo command. Keep the path and rename of a local dependency. Only the user runs this command. The compiler neither changes the manifest nor adds features to the graph:
-
-      Missing features http2, tls of node-rust. Run cargo add --path 'node_modules/@tsonic/node-rust' --features http2,tls
-
-  A function that is not reached needs no feature. So a program that imports only `node:path` can leave out OpenSSL.
-  Both [providers](https://github.com/tsoniclang/tsonic-rust/blob/f08d74041fb55b58f2c356b8330fe6b06093245b/docs/libraries.md#2-the-crate-of-a-library) use `url` for IDNA. Node also uses `util` for decoding and `readline` for decoding and terminal widths. Its `http2` feature builds the packaged nghttp2 sources with the host C compiler.
-- **Reading.** The signatures of the library are read from its own crate, with the features that are on. Those of an application come from a crate in `target/tsonic/read/native` that has only the lines with `#[path]` and the dependencies of the application. R20 measured 0.3 s for each prototype. The reader consumes the results as in section 3.
-- **Comparison.** Resolve native fields by the names on the checked layout, including renamed fields. Skip private containment fields using the shared field’s `restricted` flag. Every public field requires exactly one readable native mapping. Retain the native field type with its mapping. At each reached application substitute the closed class arguments, then compare the mapped field types at the declaration before output. `native` compares each declaration with the function of the same name: the receiver, number of inputs, modes, closed argument forms, lifetimes, bounds, result and failure channel. Compare the declared effects with the selected native contract and keep the source site. Report RUST_LINK at the declaration for a missing file, function or signature mismatch. Callback or close evidence failures belong at the call.
+- **Comparison.** Resolve native fields by the names on the checked layout, including renamed fields. Skip private containment fields using the shared field’s `restricted` flag. Every public field requires exactly one readable native mapping. Retain the native field type with its mapping. At each reached application substitute the closed class arguments, then compare the mapped field types at the declaration before output. Use the declaration supplied by the Rust reader for the receiver, inputs, ownership modes, lifetimes, bounds, result and failure channel. At each selected call, close the link with the actual arguments and check callback and close evidence.
 
   | Declaration | Function |
   | --- | --- |
   | read input `x: T` (scalar values can use `x: T` directly), `mut<T>`, `owned<T>` | `x: &T`, `x: &mut T`, `x: T`, with the forms of section 5 |
   | `x: string` | `x: &Text`, `x: &str` |
-  | `x: owned<string>`, `x: owned<Position>` | `x: Text`, `x: Position` by value, including nullable forms |
+  | `x: owned<string>` | `x: Text` by value, including the corresponding nullable form |
   | result `borrow<T, x>` | `&'a T` with the lifetime of `x` |
   | can fail | `Result<T, E>` with any `E`, best `Failure`. A function without `Result` is allowed too. |
   | `Task<T>` | async fn or future. Drop closes it unless the binding supplies more work. Result around a future covers entry failure. |
@@ -297,13 +306,14 @@ its actual path in the Cargo inputs.
   | `f: (n: int32) => void` | `impl FnMut(i32) -> Result<(), Failure>` |
   | type parameter `T` | a type parameter with bounds from section 7 |
 
-- **Two functions with one name** in Tsonic are `fill` and `fill_1` in Rust.
-  Use `External.overload` in source order, counting unused declarations.
-  Use `External.declaringClass` for static and instance paths, including
-  static calls with no instance. Only `constructs()` selects `new`.
-- **A declared class** is a `pub struct` with the same name. The constructor is `new`. It can have a `Drop`, which runs where the plan releases the value. A class with `identity: true` implements `PartialEq`, for example with `Arc::ptr_eq`, and `===` is `==` of Rust. Without it the declaration is RUST_LINK.
-- **Rules** are in `render.rules.json`. The author states the Tsonic caller's obligation in `requires`. A safe Rust function may still require an acknowledged lane range or pointer displacement in Tsonic. An unsafe Rust function requires a safety condition.
-- **Rust call safety.** Read `is_unsafe` from the selected Rust declaration. An absent or malformed answer is a library build error. Carry the answer through the link and use it for the adapter declaration, the native invocation and calls to the adapter. A safe declaration introduces no unsafe expression for the call. Conversions keep their own safety requirements. Never infer Rust call safety from the source obligation.
+- **Native identity.** Use the selected Rust item and member paths.
+  The overload and receiver belong to that selected declaration.
+  A native owner can have a Drop, which runs where the plan releases
+  the value. Preserve the reader's identity and equality contract.
+- Put `attr(native({...}))` immediately above the declaration in `render.ts` as specified by shared part 14 §4. Read the checked operation through `external(id)`. The author states the Tsonic caller's obligation in `requires`. A safe Rust function may still require an acknowledged lane range or pointer displacement in Tsonic. An unsafe Rust function requires a safety condition.
+- **Rust call safety.** Read `is_unsafe` from the selected Rust declaration. An absent or malformed answer is a library build error. Carry the answer through the link to the native invocation. A safe declaration introduces no unsafe expression for the call. Never infer Rust call safety from the source obligation.
+- **Row 24, native invocation.** For a Rust unsafe function require an explicit safety premise on the linked declaration. Shared rejects a function value requiring acknowledgement. At each direct call `emit/operations/call` checks the corresponding acknowledged operation origin when the declaration requires one. No other operation acquires the right. A missing origin invalidates the checked input. Keep the call to the generated adapter ordinary. No second safety table in layout.
+- `emit/adapters/foreign` supplies the checked condition, or the declaration identity for a receiver or argument condition, on the native call expression. `printer/module` places that adapter in a private module beside the safe code with a private import in the crate root. No independent public entry. `printer/code` evaluates converted arguments once from left to right inside the native unwind guard. For an unsafe invocation, match the tuple of prepared arguments to extend the lifetime of borrowed temporaries through the call. `printer/foreign` writes the premise and encloses only the invocation of the selected function with the prepared operands. No other argument, conversion, result handling, cleanup or wait shares this permission. A false caller premise can invalidate the native operation. Keep the check against using a field or value as an unsafe function.
 - **Types of the program.** A native file cannot name a class, a record or a union of the program, because it has no type in the output that is stable. Such a declaration is RUST_LINK. A type argument can be passed through.
 - **Panics.** A native file is a part of what `native` surrounds. A failure that a program can handle is an `Err`.
 - **`unsafe`** in a native file is the duty of its author.
@@ -320,9 +330,9 @@ its actual path in the Cargo inputs.
 | traversal of an opaque crate type | Use a declared producer or Indexed operations. An unsupported native request gets RUST_LINK at its use. |
 | nested Option without an unambiguous closed encoding | Refuse at the binding that requires it. Never collapse two distinguishable values. |
 
-## 10. Unknown
+## 10. Library classes
 
-Use part 2's tagged holder. The five Unknown operations are in part 4. Native handles use their declared adapter. Do not infer transferability, copying or destruction from the erased Rust representation.
+Read the exact selected package and nominal type. An opaque library value or position crosses only through its checked representation, the same way as another declared class or variant. A host type with a similar spelling confers no language identity.
 
 ## 11. Functions of the interface
 
@@ -339,12 +349,13 @@ Use the published Program and its selection for the checked interface.
 | Function | Rust |
 | --- | --- |
 | `createOptions()` | native provider configuration |
-| `linkFunction(options,id,path)` | register the function's one native provider, including the path or generic path recipe |
+| `linkFunction(options,id,path)` | uniform provider with the same conversions for all applications |
+| `linkApplication(options,program,site,path)` | bind one closed application by its position in externals(program). Use this form throughout a table with application-specific conversions. Supply sees each provider id once. |
 | Native argument bound in that recipe | require the trait at the indicated type argument path of each selected application |
 | `linkValue(options, conversion)` | one for each input and one for the result, by a name of the table in section 5 |
 | `linkCallback(options, input, bound)` | the selected native function trait at that position, with its checked callback effects |
-| `linkNeeds(options, error, completion, close, safety)` | Bind entry and completion conversions and call safety. A close path names the immediate adapter returning Result<(), Failure> with provider errors converted. Null selects ordinary destruction for native futures and iterators. A runtime producer already has its own close. |
-| `linkField(options, id, source, native)` | a public field of an external value class, with both its source and Rust names |
+| `linkNeeds(options, error, completion, close, safety)` | Bind entry and completion conversions and call safety. A close path names the immediate adapter returning Result<(), Failure> with provider errors converted. Null selects ordinary destruction for native futures and iterators. For an iterator conversion bind the close function to the iterator itself. It takes a mutable reference and returns its result before guarded destruction. Bind no close adapter to an unrelated conversion. A runtime producer already has its own close. |
+| `linkField(options, id, source, native, storage)` | a public external value field with source and Rust names and its direct, mutable pointer or const pointer storage form |
 | `linkCloneOn(options, id, position)` | Each listed type argument must provide Clone for a conditional Clone implementation. Check the closed application. A specialized impl proves nothing about other applications. |
 | `linkClass(options, id, path)`, `linkTrait(options, id, trait)`, `linkBound(options, id, position, trait)`, `linkParameter(…)` | the same |
 | `emitRust(program, options)` | a project with the generated files and a manifest, or a diagnostic with a code of the [HLD](../HLD.md#5-limits-and-refusals) |
@@ -364,6 +375,10 @@ The Rust reader describes provider signatures before checking. Keep its internal
 | part 0 origin extents and roots, `slot(&mut x)` writes through, retained callbacks, failed ends, Drop and explicit close, one link for two applications | libraries |
 | two versions of one crate in one program; a crate under another name; a crate with features | command |
 | a number of the format that is not known; a package with edition 2021; no `Cargo.lock` | command |
+| a retained callback without and with `'static`, including a named bound, and a borrowed callback used only during the call | command |
+| safe item and unsafe imports with and without a Safety section have `thread=any`, refusal without the premise, acknowledged call in a sendable release, and independent thread restriction on an explicit declaration | test/libraries/libraries.test.mjs, test/command/manifest.test.mjs |
+| a crate changing a lent slice and an ordinary mutable value in the same client | command |
+| a Task link omitting delivery or close failure permission in turn, with native Drop and plain completion as controls | selection |
 | a native file with a wrong input, result or error, and one that is missing | command |
 | native files: a failure, a result that comes later, a class with a constructor and methods, two functions with one name | command |
 | npm source-only dependency without Cargo files, nested npm instances, workspace path links, native dependency with a Cargo alias | command |
@@ -371,7 +386,7 @@ The Rust reader describes provider signatures before checking. Keep its internal
 | a library with an optional feature that is off: a program that does not reach its file builds, one that does gets the sentence of section 8 | command |
 | a panic of a crate: [part 5](05-tasks-and-threads.md#12-tests) | programs |
 | a function that a crate keeps and drops, whose release fails | programs: `foreign` |
-| stale native metadata after editing a file, dependency or target, and a build script that records invocation. A cache miss reads the crate in either command. A hit executes no build script. Without imports or native files no tool runs | command |
+| stale native metadata after adding or editing a member configuration, changing a file, dependency or target, and a build script that records invocation. A cache miss reads the crate in either command. A hit executes no build script. Without imports or native files no tool runs | command |
 
 ### Reader boundary for the command
 
@@ -383,9 +398,10 @@ The reader publishes declarations and link recipes in one traversal. The command
 
 ### Resolution and native comparisons
 
-A declaration uses its spelling after the shared naming rule. A reserved
-identifier takes a trailing underscore. Keep the Rust spelling in the
-path. A collision leaves both choices out. A method from a trait needs
+Keep native member names, including `File.from`, `value.delete` and `item.type`.
+Escape only reserved bindings, types and parameters with a trailing underscore.
+Contextual words stay unchanged, as do native paths. Project the constructor
+from new with constructor syntax. Omit both sides of a collision. A trait method needs
 the qualified path of its implementation. A trait name used in a path
 must itself be public. A private type behind a public alias can use the
 alias. Keep the id of the aliased item when looking up the type.
@@ -460,14 +476,17 @@ A standard module reexport with no item in the local index has a
 destination in rustdoc paths. Resolve that module by its own document.
 For a type reexport keep the public spelling as its Rust call path,
 and ask the command to describe the defining module and pass its type
-through. Unsupported destinations stay omissions.
-
+through. In `libraries/homes.ts` map each definition path to its actual
+public home by rustdoc identity. In `libraries/describe.ts` resolve
+a forwarded item through this index before queuing it. Bind that
+item and its members through the original public reexport. A request
+for a private module itself gains no access. Reject missing or
+ambiguous definitions without guessing a shorter path.
 
 Copy nested immutable references only under an independent scalar or
 text value contract. Preserve each conversion in the link. A private lifetime parameter on
 Self can name the receiver when there is no competing input. A nested
 mutation or a result referencing an unproven source remains omitted.
-
 
 For method lookup on an owned type use its implementations. An
 implementation on a reference belongs to that reference. For key lookup
@@ -511,7 +530,7 @@ result. An owner lifetime on a borrowed receiver can be shortened to
 that receiver. An unresolved lifetime remains a finding. A record cannot
 store a direct reference. In particular an optional
 tuple of references needs a different interface. For an optional
-exclusive loan read, change and insert again or use a Map entry.
+exclusive loan read, change and insert again or use an explicit borrowed result.
 
 For returned Cow<str> take into_owned and convert the resulting String
 to text. For a returned NonZero integer take get and convert the integer.
@@ -558,3 +577,5 @@ For a Rust `'static` argument check the concrete Rust representation, including 
 ## Native ownership and initialization
 
 Keep a native handle in its typed owner after a successful acquisition. Check the status, extent, initialization and lifetime required by the binding before exposing a Rust value. A callback has its checked ownership interval from section 7. Isolate each foreign operation, erased call, pin projection and transfer of uninitialized storage with its local safety reason. Use safe operations on typed values between those boundaries. Do not introduce a copy, extra allocation, second observable check or different release order to hide a native obligation.
+
+See [machine actions and their native boundary](10-machine.md).

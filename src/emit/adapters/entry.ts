@@ -1,7 +1,8 @@
-import { neverFails } from "@core/bodies/verified";
+import type { Selection } from "@program/targets/selection/selection";
+import { bodyExecutor, executorReference } from "../../machine/driver.js";
 import { internal } from "../../selection/diagnostic.js";
 import { optionalLoan } from "./conversion.js";
-import { kindSlice, kindUnion } from "@types/domains/domains";
+import { kindInterface, kindSlice, kindUnion } from "@types/domains/domains";
 import type { TypeId } from "@types/rows/type-rows";
 import { readPassing } from "@types/rows/type-rows";
 import { absence } from "../../layout/union.js";
@@ -9,15 +10,13 @@ import { IdList } from "@base/identity/list";
 import { zeros } from "@base/identity/uint32-vector";
 import type { Entry } from "@program/rows/boundary";
 import { siteOf, type Refusal } from "@program/targets/refusal";
-import { type mut, type uint32 } from "@platform/core";
+import { type borrow, type mut, type uint32 } from "@platform/core";
 import { scalarType } from "../../layout/shape.js";
 import { callerLoan, pointer, originIndex } from "../../layout/loan.js";
 import { placeText } from "../frame/link.js";
 import { Boundary, Export, Gate } from "../../tree/item.js";
 import type { Tree } from "../../tree/tree.js";
 import { Type } from "../../tree/type.js";
-import { moduleName } from "../../selection/modules.js";
-import { functionName } from "../../selection/names.js";
 import { contentType, type Forms } from "../types/typing.js";
 
 // Only the parameters in the result contract share the lifetime of the
@@ -28,16 +27,18 @@ function tied(type: Type): Type | null {
     return null;
 }
 
-// A public aggregate can be consumed or inspected without returning
-// any of its loans. Keep the lifetime wrapper in both signatures.
+// A public aggregate can be consumed, inspected or changed without returning
+// any of its loans. Keep the lifetime wrapper in each signature.
 function aggregate(tree: mut<Tree>, type: Type, link: uint32, planned: boolean): Type | null {
     const value = type.inner;
-    if (type.name === "&" && value === null) return null;
-    const inner = type.name === "&" && value !== null ? value : tree.types.add(type);
+    const byRef = type.name === "&" || type.name === "&mut";
+    if (byRef && value === null) return null;
+    const inner = byRef && value !== null ? value : tree.types.add(type);
     const owner = planned ? tree.types.add(new Type("tsonic_runtime::Owned", inner, null, null)) : inner;
-    if (type.name === "&") {
+    if (byRef) {
         const binding = tree.types.add(new Type("borrowed-local", owner, null, null));
-        return new Type(link === 0 ? "&" : "&'a", binding, null, null);
+        const ref = new Type(type.name, binding, null, null);
+        return link === 0 ? ref : tied(ref);
     }
     if (link === 1) return null;
     return new Type(link === 0 ? "borrowed-local" : "tsonic_runtime::Borrowed", owner, null, null);
@@ -67,13 +68,14 @@ function carriesAddress(forms: Forms, id: TypeId): boolean {
 
 export function entryPoint(tree: mut<Tree>, forms: Forms, entry: Entry, alias: string): Export | Refusal {
     const instance = forms.program.instance(entry.instance);
-    const module = moduleName(instance.module);
-    const name = functionName(entry.instance);
+    const item = forms.layout.routines.at(entry.instance);
     const signature = instance.signature;
     const loan = !signature.content.owned() && pointer(forms.program, signature.result, signature.content, forms.layout);
     const waits = instance.form.waits && !instance.form.yields;
-    const starts = waits || forms.layout.needsLoop(entry.instance.position);
-    const site = siteOf(forms.program, instance.origin);
+    const selection: borrow<Selection> = forms.layout.selection;
+    const body = selection.bodies.instance(entry.instance);
+    const starts = selection.driver.executor === null && (waits || forms.layout.needsLoop(entry.instance.position));
+    const site = siteOf(forms.program, entry.origin);
     if (loan && (instance.form.waits || instance.form.yields)) return internal("the owned suspension result", site);
     const id = waits ? forms.program.types.argument(signature.result, 0) : signature.result;
     const release: uint32 = signature.content.owned() ? forms.layout.releasePolicy(id) : 0;
@@ -102,8 +104,10 @@ export function entryPoint(tree: mut<Tree>, forms: Forms, entry: Entry, alias: s
         if (type === null) return internal("public input type", site);
         const releaseInput = forms.layout.releasing.has(input.type);
         const planned = input.content.owned() && releaseInput;
-        const stored = !input.content.mutable() && forms.layout.carriesLoan(input.type)
-            && !forms.program.types.kind(input.type).same(kindSlice);
+        // A trait reference already borrows the erased object. Only the box stores it.
+        const kind = forms.program.types.kind(input.type);
+        const stored = forms.layout.carriesLoan(input.type) && !kind.same(kindSlice)
+            && !(input.content.read() && kind.same(kindInterface));
         const erased = input.content.read() && !optionalLoan(tree, type) && carriesAddress(forms, input.type);
         const exposed = erased ? new Type(linked.at(i) === 0 ? "borrowed-local" : "tsonic_runtime::Borrowed", tree.types.add(type), null, null)
             : stored && !optionalLoan(tree, type) ? aggregate(tree, type, linked.at(i), releaseInput) : expose(tree, type, linked.at(i), planned);
@@ -111,9 +115,14 @@ export function entryPoint(tree: mut<Tree>, forms: Forms, entry: Entry, alias: s
         if (stored || erased || planned || optionalLoan(tree, type)) wrap = true;
         inputs.append(tree.types.add(exposed));
     }
+    if (bodyExecutor(selection, body)) {
+        const executor = executorReference(tree, forms.layout);
+        if (executor === null) return internal("public executor type", site);
+        inputs.append(tree.types.add(executor));
+    }
     const run = tree.types.run(inputs);
-    if (!wrap) return new Export(module, name, alias, run, null);
+    if (!wrap) return new Export(item.scope(), item.name, alias, run, null);
     const gate = new Gate(starts ? placeText(forms.program, instance.origin) : null, waits, mode, release, contract);
-    const boundary = new Boundary(output, signature.content.mutable(), !instance.form.yields && !waits && !instance.code.effect().same(neverFails), gate);
-    return new Export(module, name, alias, run, boundary);
+    const boundary = new Boundary(output, signature.content.mutable(), !instance.form.yields && !waits && selection.failures.body(body), gate);
+    return new Export(item.scope(), item.name, alias, run, boundary);
 }

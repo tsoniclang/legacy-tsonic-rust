@@ -1,6 +1,6 @@
 # High-level design
 
-[Part 0](https://github.com/tsoniclang/tsonic/blob/main/spec/current/lld/program/checked-program.md) defines program meaning. [Part 24](https://github.com/tsoniclang/tsonic/blob/main/spec/current/lld/24-native-targets.md) defines the writer's queries. Parts 1–9 below are local.
+[Part 0](https://github.com/tsoniclang/tsonic/blob/31840d91e/spec/current/lld/program/checked-program.md) defines program meaning. [Part 24](https://github.com/tsoniclang/tsonic/blob/31840d91e/spec/current/lld/24-native-targets.md) defines the writer's queries. Parts 1–9 below are local.
 
 ## 1. Task
 
@@ -8,7 +8,7 @@ Rust output uses the shared program and selection. Parts 1–9 specify the propo
 
 Cargo builds the generated Rust modules. The writer uses closed types, verified bodies and the program interface directly. No source tree, checker pass or later grant of access is needed.
 
-Rust checks ordinary moves, patterns, references and `Result`. Part 3 limits unsafe code to native obligations with an explicit proof. A foreign binding or platform feature we cannot support gets a diagnostic at its use.
+Rust checks ordinary moves, patterns, references and `Result`. [Part 1](lld/01-output.md#selection-rules) selects ordinary Rust forms. Forbid unsafe code in generated and runtime trees. Only an individually approved native boundary may live outside them. A foreign binding or platform feature we cannot support gets a diagnostic at its use.
 
 The following native forms keep these checks in the generated crate.
 
@@ -47,6 +47,7 @@ The command, library API and manifest share that single native index.
 | --- | --- | --- | --- |
 | native files, spellings and ABI for selected demand | `src/selection` | Rust index | [1](lld/01-output.md) |
 | how each type and each loan is represented | `src/layout` | types of Rust | [2](lld/02-values.md), [3](lld/03-loans-and-releases.md) |
+| checked machine calls and executor arguments | `src/machine` | typed instructions | [10](lld/10-machine.md) |
 | operations to statements, in a form that keeps the rules for loans | `src/emit` | a tree for each module | [3](lld/03-loans-and-releases.md), [4](lld/04-functions.md), [5](lld/05-tasks-and-threads.md) |
 | Rust as data | `src/tree` | | [1](lld/01-output.md#4-tree) |
 | text | `src/printer` | the text of each module | [1](lld/01-output.md#5-printer) |
@@ -64,7 +65,7 @@ The [tests](lld/08-tests.md) are part 8. [Part 9](lld/09-kernels.md) covers refu
 
 For an unknown divisor use part 0, Scalar operations.
 
-Try Rust references first. Use saved projections and native storage guards when Rust cannot track mutually exclusive moves. A private erased address needs the proof in part 3. A public safe signature must enforce every caller duty.
+Try Rust references first. Use saved projections and native storage guards when Rust cannot track mutually exclusive moves. A reference to a place never requires manufacturing a pointer. A public safe signature must enforce every caller duty.
 
 Emit the supplied control routes, including failed ends. Local labels may share identical work. Part 4 uses `request` for traversal and part 2 uses `prefix` for replacement. Neither reconstructs source expressions.
 
@@ -81,7 +82,7 @@ Emit the supplied control routes, including failed ends. Local labels may share 
 | the release of a type that can contain itself | a loop with a list of pending work, never nested calls | A chain of any length can be released. Nested `Drop` ends the native stack at 1,000,000 nodes. 20 ns for each node, against 30 ns with `Drop` (R5). | [3](lld/03-loans-and-releases.md#9-deep-structures) |
 | calls and local loans | `&T`, `&mut T` or split slices | Ordinary alias and lifetime checks stay with Rust. | [3](lld/03-loans-and-releases.md) |
 | an immutable scalar read | the value when identity is immaterial | No storage dependency beyond the read. | [3](lld/03-loans-and-releases.md) |
-| stored loans | a tied reference or saved place when expressible, otherwise a narrow address | An erased origin cannot become a fabricated Rust lifetime. | [3](lld/03-loans-and-releases.md) |
+| stored loans | a tied reference or saved place under its supporting owner | An erased origin cannot become a fabricated Rust lifetime. | [3](lld/03-loans-and-releases.md) |
 | errors | `Result<T, Failure>` with the failure in a block | 17 ns when it fails, against 1,728 ns for a panic (R6) | [4](lld/04-functions.md#11-errors) |
 | provider panic outside the declared contract | abort guard at crate boundary | A declared failure travels as a value. | [6](lld/06-libraries.md) |
 | Task | pinned native future, eager wrapper and explicit close | An ordinary Rust future starts lazily and dropping it cannot report a close failure. | [5](lld/05-tasks-and-threads.md) |
@@ -96,16 +97,13 @@ Emit the supplied control routes, including failed ends. Local labels may share 
 | Own form | Native type not used | Reason |
 | --- | --- | --- |
 | Failure | bare boxed native error | Preserve the originating site and exact text. The route carries closing separately. |
-| Text | String alone | Static UTF-8 or a counted buffer. Extend at an authorized Replace. |
+| Text | String alone | Borrowed or owned UTF-8, with shared storage only for retained data. Extend at an authorized Replace. |
 | `Function` | `Box<dyn FnMut>` | A read borrows the handle while access to captures follows their own rights. Rust Drop cannot report an end failure. |
-| Block | Box used as an exposed long-lived pointer source | Some erased projections must retain distinct access across a handle move. Use ordinary Box for an owner without such a dependency. |
-| Map, Set | HashMap alone | Advance needs stable insertion order across holes. |
-| Shared, Weak | Rc, Arc | Plain or atomic counts by shared crossing. The last strong end can fail. |
-| `Mutex` | `std::sync::Mutex` | A second lock by its owner is an error of the language. The lock inside is that of `std` (R15). |
+| Recursive owner | inline recursive payload | Box breaks a size cycle. Retain the selected projection with its owner. |
+| `lang:storage`, `lang:cell`, `lang:atomic` | layout inferred from library names | Use the closed carrier and exact element from [part 10](lld/10-machine.md). |
 | thread loop and tasks | tokio task | Run finalizers and report failure directly to the closer. |
-| engine for patterns | the crate `regex` | It has no backreferences and no looking ahead or behind. |
 
-**When a form of our own can go.** At each new version of Rust look at: `gen` blocks, raw pointers as receivers of `dyn` methods, a pattern that gives a raw pointer, and an asynchronous `Drop`. A switch needs the same results in the tests and the row of the measurement again.
+**When a form of our own can go.** At each new version of Rust look at: `gen` blocks, trait methods and asynchronous destruction. A switch needs the same results in the tests and the row of the measurement again.
 
 ## 4. What the platform does not give
 
@@ -114,15 +112,15 @@ These differences are not reported by Rust. Each has one owner here and tests of
 | Difference | What we do | Owner |
 | --- | --- | --- |
 | A reference imposes validity and alias requirements for its live interval. | Borrow the approved region for that interval. Use a checked split or narrow access for disjoint projections. | `layout/loan`, `emit/values/place` |
-| **A variable ends with its block**, whether or not a raw pointer to it is still used. | A variable stands in a block that contains every use of each loan of it. | `emit/routine` |
-| **`Drop` runs again** if a place behind a pointer is assigned after its value was taken. | A place that is empty is filled with `write`, not with `=`. | `emit/operations/transfer` |
+| A variable ends with its block. | A variable stands in a block that contains every use of each loan of it. | `emit/routine` |
+| Partial assignment depends on prior occupancy. | Use field bindings or an explicit conditional end before installation. | `emit/operations/transfer` |
 | Payload layout and niches are private to Rust. | Match the actual arm before projection. Never assume a tag offset. | `emit/values/arm` |
 | **`as` from a float to an integer saturates** (R11). | our check stands before it | `emit/values/number` |
-| Native integer overflow depends on Rust build flags. | Implement each arithmetic policy independently of those flags. | `emit/values/number` |
-| A native subscript can panic. | Preserve Bound and its failure destination. Use safe indexing after proof unless an exact unchecked contract requires a narrower access. | `emit/values/place` |
+| Rust build settings can trap on integer overflow. | Use width-specific wrapping instructions and the specified checks for division and shifts. | `emit/values/number` |
+| A native subscript can panic. | Preserve Bound and its failure destination. Use safe indexing after the specified check or proof. | `emit/values/place` |
 | Recursive future size | Pin in place under frame containment, otherwise use a stable handle. | `emit/control/suspend` |
 | Destruction cannot deliver a close error. | Drive the active close route on the pinned state before destruction. | `emit/control/suspend`, `runtime` |
-| Source transfer does not imply native Send. | Prove the concrete transfer, including retained addresses, or use a native owner on its own thread. | `selection/arguments`, `runtime` |
+| Source transfer does not imply native Send. | Prove the concrete transfer, including retained loans, or use a native owner on its own thread. | `selection/arguments`, `runtime` |
 
 Native code must uphold the contract of its declaration.
 
@@ -156,15 +154,23 @@ Part 0, Where targets may differ, governs Rust. Round separately, use native pow
 
 Close immediately on the owning thread. Use the iterator close error on collision. Capture a foreign message at delivery to program code, under part 0, Foreign results. See parts 4–6.
 
+A consuming call transfers the prepared owner once. The worker receives
+one such job. A dedicated thread has one join right and detaches on
+drop. A pooled job returns a task and resumes on its submitting loop.
+See [part 5 §16](lld/05-tasks-and-threads.md#16-consuming-calls-threads-and-pooled-jobs).
+
 ## 7. Target access
 
 Use part 0 attributes, contracts and Bound with part 24's selected kernel plan. Never run a macro to interpret a row.
 
 The packages in `libs/{simd,memory,pointers}` own their Rust implementations.
 Each declares the target in `tsonic.json` and the crate in `Cargo.toml`.
-The crate root is `src/native.rs` in that package.
-The backend binds ordinary declarations and conditions. It does not
-recognize a package by name or duplicate its checked operations.
+The Cargo manifest selects the crate root. Shared resolves explicit
+source imports. The reader matches the resolved path to its public
+module in the Cargo inspection and binds the selected declarations.
+A private import used in a signature refers to the selected standard
+declaration and grants no public export. See [part 6 §8](lld/06-libraries.md#8-native-files).
+Package names confer no special access.
 
 Attribute positions and native marker handling are in [part 2](lld/02-values.md#target-access). The reader binds provider rules in [part 6](lld/06-libraries.md). [Packaging](lld/07-command.md#editor-declarations) supplies editor declarations.
 
@@ -172,3 +178,25 @@ Attribute positions and native marker handling are in [part 2](lld/02-values.md#
 
 Rust supports class alignment up to 2^29 bytes. Keep structural alias identity for directives even when the layout is shared. C exports require a unique available symbol
 and a synchronous infallible signature of C-compatible scalars. Reserve `main` and check C exports against the inspected rustdoc index.
+
+### Fast native Rust forms
+
+The [selection rules](lld/01-output.md#selection-rules) apply in generated code. A native package can also use safe Rust internally behind the declared contract. “Missing” means there is no equivalent selection or operation in ordinary Tsonic. A possible implementation inside a provider does not fill that gap.
+
+| Rust idiom | Access | Example |
+|---|---|---|
+| Static generic call | Compiler for a closed instance | `sum::<i32>(xs)` or its specialized body |
+| Const generic | Compiler for a resolved extent, user in a native binding | `Buffer::<4>` |
+| Slice | Compiler for an interval with the matching right | `&mut xs[i..j]` |
+| Iterator | Compiler for a traversal with matching exits and ends | `for item in xs.iter()` |
+| Exact chunks | Compiler for fixed lane blocks, missing as a general source iterator | `xs.chunks_exact(4)` with the remainder processed separately |
+| Copy on write | Missing as a source type | `Cow<'a, str>` |
+| Owned fixed slice | Missing as a source type | `xs.into_boxed_slice()` |
+| Capacity | `reserve(n)` requests room for n additional elements. | `v.reserve(n)` |
+| Atomic ordering | Each order is a closed `MemoryOrder` argument of the instruction. | `count.load(Ordering::Acquire)` |
+| Scoped threads | Missing user scope with borrowed workers | `std::thread::scope(work)` |
+| Layout | User requests alignment, native provider controls its own ABI | `#[repr(align(16))]` |
+| Inline | User requests a hint | `#[inline]` |
+| SIMD | User selects packed lanes, compiler uses safe array operations | `[f32; 4]` with fixed lane order |
+
+Apply the [dependency policy](lld/01-output.md#7-runtime) to every shipped graph, including build scripts and linked code. No TLS provider is selected.

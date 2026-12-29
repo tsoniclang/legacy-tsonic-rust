@@ -4,6 +4,7 @@ use crate::{Failure, fault, list};
 use std::borrow::Borrow;
 use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 const NONE: u32 = u32::MAX;
 static SEED: LazyLock<u64> = LazyLock::new(|| RandomState::new().hash_one(0u8));
@@ -22,6 +23,14 @@ impl Hasher for Words {
     #[inline]
     fn finish(&self) -> u64 { self.0 }
 
+    // Same final word as write(&value.to_ne_bytes()), even when the
+    // caller cannot inline a slice copy of constant length.
+    #[inline]
+    fn write_u32(&mut self, value: u32) {
+        self.mix(u64::from(value.to_le()) | (4 << 56));
+    }
+
+    #[inline]
     fn write(&mut self, bytes: &[u8]) {
         let mut chunks = bytes.chunks_exact(8);
         for chunk in &mut chunks {
@@ -35,6 +44,7 @@ impl Hasher for Words {
     }
 }
 
+#[inline]
 fn hash<K: Hash>(key: &K) -> usize {
     let mut state = Words(*SEED);
     key.hash(&mut state);
@@ -48,17 +58,28 @@ struct Entry<K, V> {
     hash: usize,
 }
 
-#[derive(Clone)]
 pub struct Map<K, V> {
     entries: Vec<Option<Entry<K, V>>>,
     slots: Vec<u32>,
     live: u32,
+    last: AtomicU32,
+}
+
+impl<K: Clone, V: Clone> Clone for Map<K, V> {
+    fn clone(&self) -> Self {
+        Self {
+            entries: self.entries.clone(),
+            slots: self.slots.clone(),
+            live: self.live,
+            last: AtomicU32::new(NONE),
+        }
+    }
 }
 
 pub type Set<K> = Map<K, ()>;
 
 pub fn new<K, V>() -> Map<K, V> {
-    Map { entries: Vec::new(), slots: Vec::new(), live: 0 }
+    Map { entries: Vec::new(), slots: Vec::new(), live: 0, last: AtomicU32::new(NONE) }
 }
 
 impl<K, V> Map<K, V> {
@@ -67,6 +88,7 @@ impl<K, V> Map<K, V> {
         self.entries[index as usize].as_ref().unwrap()
     }
 
+    #[inline]
     fn probe(&self, code: usize, key: &K) -> usize where K: Eq {
         let mask = self.slots.len() - 1;
         let mut at = code & mask;
@@ -76,6 +98,23 @@ impl<K, V> Map<K, V> {
             at = (at + 1) & mask;
         }
         at
+    }
+
+    // Most changes replace an existing value. Only a miss can require
+    // space for another entry. Reuse the first probe unless the table moves.
+    #[inline]
+    fn change(&mut self, code: usize, key: &K) -> usize where K: Eq {
+        let live = self.live as usize;
+        let capacity = self.slots.len();
+        if capacity != 0 {
+            let at = self.probe(code, key);
+            if found(self.slots[at]) ||
+                (live < capacity - capacity / 4 && self.entries.len() < NONE as usize) {
+                return at;
+            }
+        }
+        self.prepare(live.saturating_add(1).min(NONE as usize));
+        self.probe(code, key)
     }
 
     fn rebuild(&mut self, capacity: usize) {
@@ -149,6 +188,11 @@ pub fn find<K: Eq + Hash, V>(map: &Map<K, V>, key: &K) -> u32 {
 }
 
 #[inline]
+pub fn contains_key<K: Eq + Hash, V>(map: &Map<K, V>, key: &K) -> bool {
+    found(find(map, key))
+}
+
+#[inline]
 pub fn require<K: Eq + Hash, V>(map: &Map<K, V>, key: &K, site: &'static str) -> Result<u32, Failure> {
     let index = find(map, key);
     if found(index) { Ok(index) } else { Err(fault::missingkey(site)) }
@@ -165,18 +209,14 @@ pub fn entries<K, V>(map: &Map<K, V>) -> impl Iterator<Item = (u32, &K, &V)> {
     })
 }
 
-/// # Safety
-/// The map is live and the selected entry remains present throughout the loan.
 #[inline]
-pub unsafe fn key<K, V>(map: *const Map<K, V>, index: u32) -> *const K {
-    &raw const unsafe { &*map }.entry(index).key
+pub fn key<K, V>(map: &Map<K, V>, index: u32) -> &K {
+    &map.entry(index).key
 }
 
-/// # Safety
-/// The map is live and the selected entry remains present throughout the loan.
 #[inline]
-pub unsafe fn value<K, V>(map: *const Map<K, V>, index: u32) -> *const V {
-    &raw const unsafe { &*map }.entry(index).value
+pub fn value<K, V>(map: &Map<K, V>, index: u32) -> &V {
+    &map.entry(index).value
 }
 
 /// # Safety
@@ -193,7 +233,10 @@ pub unsafe fn value_mut<K, V>(map: *mut Map<K, V>, index: u32) -> *mut V {
 #[inline]
 pub fn get<K: Eq + Hash, V: Clone>(map: &Map<K, V>, key: impl Borrow<K>) -> Option<V> {
     let index = find(map, key.borrow());
-    found(index).then(|| map.entry(index).value.clone())
+    if !found(index) { return None; }
+    // This publishes no data. Concurrent readers may leave any index.
+    map.last.store(index, Relaxed);
+    Some(map.entry(index).value.clone())
 }
 
 #[inline]
@@ -203,56 +246,36 @@ pub fn replace<K: Eq + Hash, V>(map: &mut Map<K, V>, key: K, value: V) -> Option
 
 // A release returns its error as data. Finish the replacement before the
 // caller can observe the error, retaining the old key and its order.
+#[inline]
 fn install<K: Eq + Hash, V, R>(map: &mut Map<K, V>, key: K, value: V, displaced: impl FnOnce(V) -> R) -> Option<R> {
-    let code = hash(&key);
-    let total = map.live as usize;
-    map.prepare(total.saturating_add(1).min(NONE as usize));
-    let at = map.probe(code, &key);
-    let index = map.slots[at];
-    if found(index) {
-        drop(key);
-        let slot = &mut map.entries[index as usize];
-        let entry = slot.take().unwrap();
-        let result = displaced(entry.value);
-        *slot = Some(Entry { key: entry.key, hash: entry.hash, value });
-        return Some(result);
-    }
-    insert_at(map, at, code, key, value);
-    None
+    let live = map.live as usize;
+    if map.entries.len() - live > live { map.prepare(live); }
+    // An intervening call could have erased, moved or replaced the entry.
+    let hint = *map.last.get_mut();
+    let index = if map.entries.get(hint as usize).and_then(Option::as_ref).is_some_and(|e| e.key == key) {
+        hint
+    } else {
+        let code = hash(&key);
+        let at = map.change(code, &key);
+        let index = map.slots[at];
+        if !found(index) {
+            insert_at(map, at, code, key, value);
+            return None;
+        }
+        index
+    };
+    drop(key);
+    let slot = &mut map.entries[index as usize];
+    let entry = slot.take().unwrap();
+    let result = displaced(entry.value);
+    *slot = Some(Entry { key: entry.key, hash: entry.hash, value });
+    Some(result)
 }
 
 fn insert_at<K, V>(map: &mut Map<K, V>, at: usize, code: usize, key: K, value: V) {
     map.live = list::count(map.live as usize + 1);
     map.slots[at] = list::count(map.entries.len());
     map.entries.push(Some(Entry { value, key, hash: code }));
-}
-
-// Only for a pure update of a copy value with a stable, borrowed key.
-// The caller must not observe or mutate the map during the update.
-#[inline]
-pub fn update_copy<K: Eq + Hash + Clone, V: Copy>(
-    map: &mut Map<K, V>, key: &K, update: impl FnOnce(Option<V>) -> V,
-) {
-    let code = hash(key);
-    let capacity = map.slots.len();
-    let mut at = 0;
-    if capacity != 0 {
-        at = map.probe(code, key);
-        let index = map.slots[at];
-        if found(index) {
-            let entry = map.entries[index as usize].as_mut().unwrap();
-            entry.value = update(Some(entry.value));
-            return;
-        }
-    }
-    let value = update(None);
-    let previous = map.entries.len();
-    map.prepare(map.live as usize + 1);
-    // Growth or compaction can change the vacant slot.
-    if capacity != map.slots.len() || previous != map.entries.len() {
-        at = map.probe(code, key);
-    }
-    insert_at(map, at, code, key.clone(), value);
 }
 
 #[inline]
@@ -262,7 +285,8 @@ pub fn put<K: Eq + Hash, V>(map: &mut Map<K, V>, key: K, value: V) {
 
 pub fn take<K: Eq + Hash, V>(map: &mut Map<K, V>, key: impl Borrow<K>) -> Option<V> {
     if map.live == 0 { return None; }
-    map.prepare(map.live as usize);
+    let live = map.live as usize;
+    if map.entries.len() - live > live { map.prepare(live); }
     let key = key.borrow();
     let at = map.probe(hash(key), key);
     let index = map.slots[at];
@@ -292,12 +316,92 @@ mod tests {
     }
 
     #[test]
+    fn replacement_at_the_load_limit_keeps_the_existing_table() {
+        let mut map = new();
+        for i in 0..6 { put(&mut map, Collision(i), i); }
+        let before = map.slots.len();
+        put(&mut map, Collision(3), 9);
+        assert_eq!(map.slots.len(), before);
+        assert_eq!(get(&map, Collision(3)), Some(9));
+        put(&mut map, Collision(6), 7);
+        assert!(map.slots.len() > before);
+        assert_eq!(get(&map, Collision(6)), Some(7));
+    }
+
+    #[test]
+    fn integer_hash_matches_the_native_bytes() {
+        for n in [0, 1, 256, 0x1234abcd, u32::MAX] {
+            let mut bytes = Words(*SEED);
+            bytes.write(&n.to_ne_bytes());
+            assert_eq!(hash(&n), bytes.finish() as usize);
+            assert_eq!(hash(&(n as i32)), bytes.finish() as usize);
+        }
+    }
+
+    #[test]
+    fn a_hit_saves_one_hash_only_for_the_matching_live_entry() {
+        use std::cell::Cell;
+        struct Key<'a>(u32, &'a Cell<u32>);
+        impl PartialEq for Key<'_> {
+            fn eq(&self, other: &Self) -> bool { self.0 == other.0 }
+        }
+        impl Eq for Key<'_> {}
+        impl Hash for Key<'_> {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                self.1.set(self.1.get() + 1);
+                state.write_u8(0);
+            }
+        }
+        let calls = Cell::new(0);
+        let key = |n| Key(n, &calls);
+        let mut m = new();
+        for i in 0..3 { put(&mut m, key(i), i); }
+        assert_eq!(get(&m, key(1)), Some(1));
+        calls.set(0);
+        assert_eq!(replace(&mut m, key(1), 11), Some(1));
+        assert_eq!(calls.get(), 0);
+        assert_eq!(replace(&mut m, key(2), 12), Some(2));
+        assert_eq!(calls.get(), 1);
+        assert_eq!(take(&mut m, key(1)), Some(11));
+        assert_eq!(replace(&mut m, key(1), 21), None);
+        assert_eq!(get(&m, key(1)), Some(21));
+        clear(&mut m);
+        assert_eq!(replace(&mut m, key(1), 31), None);
+    }
+
+    #[test]
+    fn simultaneous_reads_cannot_redirect_a_replacement() {
+        let mut m = new();
+        for i in 0..16 { put(&mut m, Collision(i), i); }
+        std::thread::scope(|scope| {
+            let m = &m;
+            for offset in [0, 1] {
+                scope.spawn(move || {
+                    for j in 0..128 {
+                        let i = (j * 2 + offset) % 16;
+                        assert_eq!(get(m, Collision(i)), Some(i));
+                    }
+                });
+            }
+        });
+        let before = m.clone();
+        for i in 0..16 {
+            assert_eq!(replace(&mut m, Collision(i), i + 1), Some(i));
+            assert_eq!(get(&before, Collision(i)), Some(i));
+        }
+    }
+
+    #[test]
     fn update_after_deletion_and_growth() {
         let mut map = new();
-        for i in 0..32 { update_copy(&mut map, &Collision(i), |x| x.unwrap_or(i)); }
-        for i in 0..25 { take(&mut map, Collision(i)); }
-        update_copy(&mut map, &Collision(26), |x| x.unwrap() + 10);
-        update_copy(&mut map, &Collision(5), |x| x.unwrap_or(50));
+        for i in 0..32 { put(&mut map, Collision(i), i); }
+        for i in 0..17 { take(&mut map, Collision(i)); }
+        let value = get(&map, Collision(26)).unwrap();
+        put(&mut map, Collision(26), value + 10);
+        assert_eq!(map.entries.len(), 15);
+        for i in 17..25 { take(&mut map, Collision(i)); }
+        let value = get(&map, Collision(5)).unwrap_or(50);
+        put(&mut map, Collision(5), value);
         assert_eq!(length(&map), 8);
         assert_eq!(get(&map, Collision(26)), Some(36));
         assert_eq!(get(&map, Collision(5)), Some(50));
@@ -353,6 +457,7 @@ mod tests {
         impl Drop for Key<'_> {
             fn drop(&mut self) { self.2.borrow_mut().push(self.1); }
         }
+        #[derive(Clone)]
         struct Value<'a>(u32, &'a RefCell<Vec<u32>>);
         impl crate::TryRelease for Value<'_> {
             fn try_release(self) -> Result<(), Failure> {
@@ -364,6 +469,7 @@ mod tests {
         let mut map = new();
         put_try(&mut map, Key(1, 1, &events), Value(2, &events)).unwrap();
         put_try(&mut map, Key(2, 3, &events), Value(4, &events)).unwrap();
+        assert_eq!(get(&map, &map.entry(0).key).unwrap().0, 2);
         let err = put_try(&mut map, Key(1, 6, &events), Value(5, &events)).unwrap_err();
         assert_eq!(err.place(), "other");
         assert_eq!(*events.borrow(), [6, 2]);
@@ -440,16 +546,6 @@ unsafe impl<K, V: crate::Step> crate::Step for Map<K, V> {
         }
         Ok(())
     }
-}
-
-// The emitter supplies only constant operands and a wrapping integer operation.
-#[inline]
-pub fn add_copy<K: Eq + Hash + Clone, V: Copy>(map: &mut Map<K, V>, key: &K, missing: V, delta: V)
-where
-    std::num::Wrapping<V>: std::ops::Add<Output = std::num::Wrapping<V>>,
-{
-    use std::num::Wrapping;
-    update_copy(map, key, |old| (Wrapping(old.unwrap_or(missing)) + Wrapping(delta)).0);
 }
 
 #[test]

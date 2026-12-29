@@ -20,6 +20,14 @@ const operations = new Map([
     ["callKept", "call_kept"], ["B.constructor", "make"], ["B.value", "value"],
 ]);
 
+// Library declarations in projects without a shared boundary module.
+const declared = new Map([
+    ["S.get", "get"], ["A.new", "left"], ["A.fun", "offset"], ["B.new", "right_from"],
+    ["read", "same"], ["local", "local"], ["join", "join"], ["under", "under"],
+    ["Log.new", "log"], ["Log.of", "from_parts"], ["Log.add", "log_add"],
+    ["get", "read_unknown"], ["put", "write_unknown"],
+]);
+
 function conversion(target, input) {
     if (target === "same" && input.type === "tsonic_runtime::Text") return "string";
     if (!input.callback || target === "twice" || target === "later_call") return "direct";
@@ -30,31 +38,29 @@ function conversion(target, input) {
 export function boundary(program, options) {
     const used = new Set();
     let source = native;
-    for (const site of api.externals(program)) {
-        if (used.has(site.id)) continue;
+    for (const [i, site] of api.externals(program).entries()) {
         if (site.id === "turn#later") {
-            api.linkFunction(options, site.id, "crate::boundary::later");
+            api.linkApplication(options, program, i, "crate::boundary::later");
             api.linkValue(options, "direct");
             api.linkNeeds(options, "none", "failure", null, "safe");
             used.add(site.id);
             continue;
         }
-        if (site.id === "boundary#reset") {
-            source += "\npub fn reset(tx: &mut " + site.inputs[0].type + ") { tx.field0 += 1; }\n";
+        if (site.id === "boundary#reset" && !used.has(site.id)) {
+            source += "\npub fn reset(tx: &mut " + site.inputs[0].type + ") { tx.id += 1; }\n";
         }
-        if (!site.id.startsWith("boundary#")) continue;
-        let target = operations.get(site.id.slice("boundary#".length));
+        let target = site.id.startsWith("boundary#") ? operations.get(site.id.slice("boundary#".length)) : declared.get(site.id);
         if (target === undefined) continue;
         if (target === "cell" && !site.inputs.length) target = "blank";
         if (target === "consumer" && site.name === "get") target = "generic_consumer";
-        api.linkFunction(options, site.id, "crate::boundary::" + target);
+        api.linkApplication(options, program, i, "crate::boundary::" + target);
         for (const input of site.inputs) api.linkValue(options, conversion(target, input));
         api.linkValue(options, target === "same" ? conversion(target, site.result) : "direct");
         const fails = ["apply", "invoke", "map", "next", "call_kept", "stop", "fail_close"];
         api.linkNeeds(options, fails.includes(target) ? "failure" : "none", null, null, "safe");
         used.add(site.id);
     }
-    const names = new Map([["boundary#B", "B"], ["S", "Cell"], ["boundary#Cell", "Cell"], ["Deque", "Deque"],
+    const names = new Map([["boundary#B", "B"], ["Log", "Log"], ["S", "Cell"], ["boundary#Cell", "Cell"], ["Deque", "Deque"],
         ["It", "It"], ["Conn", "Conn"], ["Port", "Port"], ["A", "Left"], ["B", "Right"],
         ["Stats", used.has("boundary#point") ? "Point" : "Stats"]]);
     const linked = new Set();
@@ -66,7 +72,7 @@ export function boundary(program, options) {
         if (name === "Stats" || name === "B") api.linkTrait(options, id, "core::cmp::PartialEq");
         if (!["Deque", "Conn", "It"].includes(name)) api.linkTrait(options, id, "core::clone::Clone");
         if (["Left", "Right", "Port"].includes(name)) api.linkTrait(options, id, "core::marker::Copy");
-        if (name === "Point") for (const field of ["x", "y"]) api.linkField(options, id, field, field);
+        if (name === "Point") for (const field of ["x", "y"]) api.linkField(options, id, field, field, "direct");
     }
     return used.size === 0 ? null : source;
 }

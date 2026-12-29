@@ -5,7 +5,7 @@ import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildCalls, execute, runtime } from "./build.mjs";
 import { miri } from "./miri.mjs";
-import { invocation, unionAnswers } from "./emission.mjs";
+import { invocation, resultAnswers } from "./emission.mjs";
 
 const heap = fileURLToPath(new URL("./heap.rs", import.meta.url));
 
@@ -53,6 +53,9 @@ impl Answer for tsonic_runtime::Text {
         result
     }
 }
+impl<T: Answer> Answer for tsonic_runtime::Owned<T> {
+    fn json(&self) -> String { self.get().json() }
+}
 impl<T: Answer> Answer for Option<T> {
     fn json(&self) -> String { self.as_ref().map_or_else(|| String::from("null"), Answer::json) }
 }
@@ -75,14 +78,14 @@ function client(folder, row) {
         assert.ok(path.startsWith(folder + sep) && path.endsWith(".rs"));
         mkdirSync(dirname(path), { recursive: true });
         let text = file.text;
-        if (file.path === "lib.rs") {
-            if (row.output.support) text += "\nmod boundary {\n" + row.output.support + "\n}\n";
+        if (file.path === "lib.rs" && row.output.support) text += "\n#[allow(dead_code)]\nmod boundary {\n" + row.output.support + "\n}\n";
+        if (file.path === "lib.rs" && row.calls.length) {
             const warm = row.output.files.flatMap(file => file.statics)
                 .map(name => `    std::sync::LazyLock::force(&crate::${name});`);
             if (row.output.support) warm.push("    crate::boundary::prepare();");
             const finish = row.output.support ? "\n        crate::boundary::finish();" : "";
             const calls = row.calls.map(call => "    measure(|| {\n" + invocation(row.output, call) + finish + "\n    });");
-            text += "\npub mod ts0_client {\n" + support + unionAnswers(row.output) + "\npub fn client(measure: fn(fn())) {\n" + [...warm, ...calls].join("\n") + "\n}\n}\n";
+            text += "\npub mod ts0_client {\n" + support + resultAnswers(row.output) + "\npub fn client(measure: fn(fn())) {\n" + [...warm, ...calls].join("\n") + "\n}\n}\n";
         }
         writeFileSync(path, text);
     }
@@ -90,6 +93,7 @@ function client(folder, row) {
 
 function batch(rows, release) {
     const folder = mkdtempSync(join(tmpdir(), "tsonic-rust-calls-"));
+    const checkOnly = rows.every(row => !row.calls.length);
     const dependencies = [];
     const lines = [];
     for (const [index, row] of rows.entries()) {
@@ -99,7 +103,13 @@ function batch(rows, release) {
         const manifest = `[package]\nname = "${name}"\nversion = "0.0.0"\nedition = "2024"\n[lib]\npath = "lib.rs"\n`;
         writeFileSync(join(path, "Cargo.toml"), manifest + `[dependencies]\ntsonic_runtime = { path = ${JSON.stringify(runtime)} }\n`);
         dependencies.push(`${name} = { path = "${name}" }`);
-        lines.push(name + "::ts0_client::client(heap::measure);");
+        if (row.calls.length) lines.push(name + "::ts0_client::client(heap::measure);");
+    }
+    if (checkOnly) {
+        const members = rows.map((_, index) => "case_" + index);
+        writeFileSync(join(folder, "Cargo.toml"), `[workspace]\nresolver = "3"\nmembers = ${JSON.stringify(members)}\n`);
+        const { rejected } = buildCalls(folder, release, true);
+        return rejected ? { rejected } : { answers: rows.map(() => []) };
     }
     writeFileSync(join(folder, "Cargo.toml"), `[package]
 name = "calls"
@@ -118,7 +128,7 @@ fn main() {
     ${lines.join("\n    ")}
 }
 `);
-    const built = buildCalls(folder, release);
+    const built = buildCalls(folder, release, false);
     if (built.rejected) return built;
     const model = process.env.TSONIC_RUST_CASE_MIRI;
     if (model) assert.ok(["stacked", "tree"].includes(model), model);

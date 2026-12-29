@@ -20,6 +20,12 @@ import { type BinaryOperator,
     rustCheckedSub, rustCheckedPow, rustCheckedMul,
 } from "../../tree/operator.js";
 
+// The target pointer width is 64 bits. Keep the sign in both directions.
+export function fieldWidth(tree: mut<Tree>, value: Id<Expression>, signed: boolean, store: boolean): Id<Expression> {
+    if (store) return tree.expressions.add(new Cast(value, signed ? "isize" : "usize"));
+    return tree.expressions.add(new Cast(value, signed ? "i64" : "u64"));
+}
+
 export function relation(which: Relation): BinaryOperator {
     if (which.same(relationLess)) return rustLess;
     if (which.same(relationLessEqual)) return rustAtMost;
@@ -107,7 +113,9 @@ export function convert(tree: mut<Tree>, row: Convert, value: Id<Expression>, pl
     let source = value;
     if (small(row.from)) source = tree.expressions.add(new Method(value, "to_f64"));
     if (small(row.to)) {
-        if (!floating(row.from)) source = tree.expressions.add(new Cast(value, signedInteger(row.from) ? "i64" : "u64"));
+        if (!floating(row.from) && widthOf(row.from) < 64) {
+            source = tree.expressions.add(new Cast(value, signedInteger(row.from) ? "i64" : "u64"));
+        }
         return invoke(tree, concat(to.name, "::from"), source, null);
     }
     if (!row.fails) return tree.expressions.add(new Cast(source, to.name));

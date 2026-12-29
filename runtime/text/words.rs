@@ -1,12 +1,7 @@
-use crate::{Text, list, needle::Needle};
-use std::cmp::Ordering;
+#![forbid(unsafe_code)]
 
-#[inline]
-pub fn is_empty(value: &Text) -> bool { value.is_empty() }
-#[inline]
-pub fn byte_count(value: &Text) -> u32 { list::count(value.len()) }
-#[inline]
-pub fn character_count(value: &Text) -> u32 { list::count(value.chars().count()) }
+use crate::{Text, list};
+use std::cmp::Ordering;
 
 #[inline]
 pub fn compare(a: &Text, b: &Text) -> i32 {
@@ -17,14 +12,8 @@ pub fn compare(a: &Text, b: &Text) -> i32 {
     }
 }
 
-#[inline]
-pub fn contains(text: &Text, needle: impl Needle) -> bool { needle.occurs_in(text) }
-#[inline]
-pub fn starts_with(text: &Text, needle: impl Needle) -> bool { needle.prefix_of(text) }
-#[inline]
-pub fn ends_with(text: &Text, needle: impl Needle) -> bool { needle.suffix_of(text) }
 pub fn bytes(text: &Text) -> Vec<u8> {
-    byte_count(text);
+    list::count(text.len());
     text.as_bytes().to_vec()
 }
 pub fn from_bytes(value: &[u8]) -> Option<Text> { str::from_utf8(value).ok().map(Text::from) }
@@ -44,8 +33,8 @@ mod tests {
         assert_eq!(from_bytes(&[0xf0, 0x9f]), None);
         assert_eq!(from_code(0xdfff), None);
         let text = from_code(0x1f600).unwrap();
-        assert_eq!(byte_count(&text), 4);
-        assert_eq!(character_count(&text), 1);
+        assert_eq!(list::count(text.len()), 4);
+        assert_eq!(list::count(text.chars().count()), 1);
         assert_eq!(text.chars().map(u32::from).collect::<Vec<_>>(), [0x1f600]);
         assert_eq!(from_bytes(&bytes(&text)), Some(text));
     }
@@ -59,8 +48,9 @@ fn blank(c: char) -> bool {
 }
 
 pub fn trim(text: &Text) -> Text {
-    let part = text.trim_matches(blank);
-    if part.len() == text.len() { text.clone() } else { Text::from(part) }
+    let tail = text.trim_start_matches(blank);
+    let first = text.len() - tail.len();
+    text.part(first..first + tail.trim_end_matches(blank).len())
 }
 
 fn contains_scalar(rows: &[(u32, u32)], code: u32) -> bool {
@@ -70,12 +60,11 @@ fn contains_scalar(rows: &[(u32, u32)], code: u32) -> bool {
     code - start < count
 }
 
-fn append_code(out: &mut Text, code: u32) {
-    let mut bytes = [0; 4];
-    out.extend(char::from_u32(code).unwrap().encode_utf8(&mut bytes));
+fn append_code(out: &mut String, code: u32) {
+    out.push(char::from_u32(code).unwrap());
 }
 
-fn change(out: &mut Text, code: u32, rows: &[(u32, u32, u32, i32)], groups: &[(u32, [u32; 3])]) {
+fn change(out: &mut String, code: u32, rows: &[(u32, u32, u32, i32)], groups: &[(u32, [u32; 3])]) {
     if let Ok(i) = groups.binary_search_by_key(&code, |row| row.0) {
         for part in groups[i].1 {
             if part != 0 { append_code(out, part); }
@@ -95,25 +84,25 @@ fn change(out: &mut Text, code: u32, rows: &[(u32, u32, u32, i32)], groups: &[(u
 }
 
 pub fn upper(text: &Text) -> Text {
-    let mut out = Text::literal("");
+    let mut out = String::with_capacity(text.len());
     for c in text.chars() { change(&mut out, c as u32, UPPER, UPPER_GROUPS); }
-    out
+    Text::from(out)
 }
 
 pub fn lower(text: &Text) -> Text {
-    let mut out = Text::literal("");
+    let mut out = String::with_capacity(text.len());
     let mut after_cased = false;
     let mut chars = text.chars();
     while let Some(c) = chars.next() {
         if c == 'Σ' && after_cased {
             let next = chars.clone().find(|&letter| !contains_scalar(IGNORED, letter as u32));
-            out.extend(if next.is_some_and(|x| contains_scalar(CASED, x as u32)) { "σ" } else { "ς" });
+            out.push_str(if next.is_some_and(|x| contains_scalar(CASED, x as u32)) { "σ" } else { "ς" });
         } else {
             change(&mut out, c as u32, LOWER, LOWER_GROUPS);
         }
         if !contains_scalar(IGNORED, c as u32) { after_cased = contains_scalar(CASED, c as u32); }
     }
-    out
+    Text::from(out)
 }
 
 #[test]

@@ -8,19 +8,24 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { emit } from "./source.mjs";
 
-test("integer map updates require the same key and a plain fallback", () => {
-    for (const [key, fallback, fused] of [["k", "7", true], ["other", "7", false], ["k", "read()", false]]) {
-        const { project, diagnostic } = emit(`
-function read(): int32 { return 7; }
-export function run(k: int32, other: int32): int32 {
+test("map updates check the actual key and evaluate the fallback only on a miss", () => {
+    const { project, diagnostic } = emit(`
+function read(fail: boolean): int32 { if (fail) throw new Error("fallback"); return 7; }
+export function run(k: int32, other: int32, fail: boolean): int32 {
     let m = new Map<int32, int32>();
-    m.set(k, (m.get(${key}) ?? ${fallback}) + 2);
-    return m.get(k) ?? 0;
+    m.set(k, (m.get(k) ?? 7) + 2);
+    m.set(other, (m.get(k) ?? 7) + 2);
+    m.set(k, (m.get(k + 1) ?? read(fail)) + 2);
+    return (m.get(k) ?? 0) * 100 + (m.get(other) ?? 0);
 }`);
-        assert.equal(diagnostic, null);
-        const code = project.files.map(file => file.text).join("\n");
-        assert.equal(code.includes("map::add_copy"), fused);
-    }
+    assert.equal(diagnostic, null);
+    runClient(project, `
+fn main() {
+    assert_eq!(library::run(4, 5, true).unwrap(), 1311);
+    assert_eq!(library::run(4, 6, false).unwrap(), 911);
+    assert_eq!(library::run(4, 4, false).unwrap(), 909);
+    assert!(library::run(4, 6, true).is_err());
+}`);
 });
 
 test("an exported view preserves the lifetime of a copied scalar provider", () => {
@@ -30,7 +35,7 @@ export function view(x: int32): origins<View, x> { return new View(x); }`);
     assert.equal(diagnostic, null);
     const root = project.files.find(file => file.path === "lib.rs").text;
     assert.match(root, /<'a>\(a0: &'a i32\).*Borrowed<'a,/);
-    assert.match(root, /::f\d+\(\*a0\)/);
+    assert.match(root, /::view\(\*a0\)/);
 });
 
 test("a consuming interface method transfers the boxed receiver once", () => {
@@ -44,7 +49,7 @@ export function run(): int32 { return consume(new Item()); }`);
     assert.equal(diagnostic, null);
     const text = project.files.find(file => file.path === "tsonic_types.rs").text;
     assert.match(text, /fn call_0\(self: Box<Self>\)/);
-    assert.match(text, /::f\d+\(\*self\)/);
+    assert.match(text, /crate::tsonic_types::Item::take\(\*self\)/);
 });
 
 test("a separate Rust caller constructs a public record and implements an interface", () => {
@@ -322,4 +327,253 @@ fn send<T: Send>(_: T) {}
 fn main() { send(exports::identity(3)); }`, "check");
     assert.notEqual(sent.status, 0);
     assert.match(sent.stderr, /E0277[\s\S]*cannot be sent between threads/);
+});
+
+test("kernel demand names the first selected launch before Rust provider lookup", async () => {
+    const {shared} = await import("../support/adapter.mjs");
+    const {readCases, projectOf} = await shared("read.mjs");
+    const {build} = await shared("current.mjs");
+    const [{content}] = await readCases(["modules/kernels/calls:two-arrows"]);
+    const modules = content.modules.map(row => row.module === "entry.ts" ?
+        {...row, text: row.text + "\nexport function cpu(): int32 { return 23; }"} : row);
+    const first = modules.find(row => row.module === "entry.ts").text.indexOf("each(i");
+    assert.ok(first >= 0);
+    const {program, diagnostics} = api.checkSource(build(api, {...projectOf({...content, modules}), library: true}));
+    assert.ok(program, JSON.stringify(diagnostics));
+    const names = api.programEntries(program).map(entry => entry.name);
+    for (const testBuild of [false, true]) {
+        const select = name => {
+            const options = api.createOptions();
+            options.test = testBuild;
+            api.selectEntry(options, names.indexOf(name));
+            return api.emitRust(program, options);
+        };
+        const cpu = select("cpu");
+        assert.equal(cpu.diagnostic, null);
+        assert.ok(cpu.project);
+        const {diagnostic, project} = select("run");
+        assert.equal(project, null);
+        assert.equal(diagnostic.code, "RUST_LINK");
+        assert.match(diagnostic.message, /GPU/);
+        assert.equal(diagnostic.site.source, "entry.ts");
+        assert.equal(diagnostic.site.instance, "app");
+        assert.equal(diagnostic.site.start, first);
+    }
+});
+
+test("a chain keeps later tests after the preceding false edge and rejoins once", () => {
+    const { project, diagnostic } = emit(`
+function later(k: int32): boolean {
+    if (k === 0 || k === 3) throw new Error("late");
+    return k === 1;
+}
+export function pick(k: int32): int32 {
+    let value: int32 = 0;
+    if (k === 0) value = 99;
+    else if (later(k)) value = 42;
+    else value = 5;
+    return value + 1;
+}`);
+    assert.equal(diagnostic, null);
+    const body = project.files.find(file => file.path.endsWith("m0.rs")).text;
+    assert.match(body, /'(choice\d+): \{[\s\S]*?break '\1;[\s\S]*?break '\1;/);
+    runClient(project, `
+fn main() {
+    assert_eq!(library::pick(0).unwrap(), 100);
+    assert_eq!(library::pick(1).unwrap(), 43);
+    assert_eq!(library::pick(2).unwrap(), 6);
+    assert!(library::pick(3).is_err());
+}`);
+});
+
+test("an earlier class preserves the public value and loan arms of a union", () => {
+    const source = `
+export class Circle { n: int32; constructor(n: int32) { this.n = n; } }
+export type Item = Circle | string | int32;
+export function make(n: int32): Item { return n; }
+export function read(x: Item): int32 { if (is<int32>(x)) return x; return 0; }`;
+    const before = `
+export class Earlier { v: string; constructor(v: string) { this.v = v; } }
+export function extra(x: Earlier): boolean { return false; }`;
+    const client = `
+use library::types::{Item, Item_Loan};
+fn main() {
+    let Item::Int32_1adaaabc(n) = library::make(42) else { panic!("wrong variant") };
+    assert_eq!(n, 42);
+    let _ = Item::Int32_1adaaabc(n);
+    let _ = Item_Loan::Int32_1adaaabc(n);
+}`;
+    let parts;
+    for (const prefix of ["", before]) {
+        const { project, diagnostic } = emit(prefix + source);
+        assert.equal(diagnostic, null);
+        const item = project.manifest.types.find(row => row.name === "Item");
+        parts ??= item.parts;
+        assert.deepEqual(item.parts, parts);
+        assert.equal(parts.length, 3);
+        for (const name of parts) {
+            for (const owner of ["Item", "Item_Loan"]) {
+                const found = project.files.flatMap(file => file.variants)
+                    .filter(v => v.owner === "crate::types::" + owner && v.name === name);
+                assert.equal(found.length, 1, name);
+            }
+        }
+        runClient(project, client);
+    }
+});
+
+test("absence, void and a diverging result have distinct Rust types", () => {
+    const { project, diagnostic } = emit(`
+export function absent(): null { return null; }
+export function nothing(): void {}
+export function forever(): never { return forever(); }
+`);
+    assert.equal(diagnostic, null);
+    runClient(project, `
+use core::convert::Infallible;
+fn main() {
+    let _: fn() -> Infallible = library::forever;
+    let _: () = library::nothing();
+    let value: Option<Infallible> = library::absent();
+    assert!(value.is_none());
+}`);
+});
+
+test("a public change borrows a view without consuming its stored loan", () => {
+    const { project, diagnostic } = emit(`
+class View {
+    text: borrow<string, a>;
+    n: int32;
+    constructor(a: string) { this.text = a; this.n = 0; }
+}
+export function make(a: string): origins<View, a> { return new View(a); }
+export function inc(v: mut<View>): int32 { v.n += 1; return v.n; }`);
+    assert.equal(diagnostic, null);
+    runClient(project, `
+fn main() {
+    let text = tsonic_runtime::Text::literal("example");
+    let mut v = library::make(&text);
+    assert_eq!(library::inc(&mut v), 1);
+    assert_eq!(library::inc(&mut v), 2);
+}`);
+});
+
+test("changing a planned public view twice leaves its one end with the caller", () => {
+    const { project, diagnostic } = emit(`
+class View {
+    ends: mut<int32, ends>;
+    n: int32;
+    constructor(ends: mut<int32>) { this.ends = ends; this.n = 0; }
+    @drop close(this: mut<View>): void { this.ends += 1; }
+}
+export function make(ends: mut<int32>): origins<View, ends> { return new View(ends); }
+export function inc(v: mut<View>): int32 { v.n += 1; return v.n; }`);
+    assert.equal(diagnostic, null);
+    runClient(project, `
+fn main() {
+    let mut ends = 0;
+    let mut v = library::make(&mut ends);
+    assert_eq!(library::inc(&mut v), 1);
+    assert_eq!(library::inc(&mut v), 2);
+    v.release().unwrap();
+    assert_eq!(ends, 1);
+}`);
+});
+
+test("a finish duty warns through the public re-export and a consuming call satisfies it", () => {
+    const { project, diagnostic } = emit(`
+class Work {
+    n: int32;
+    constructor() { this.n = 1; }
+    @finish end(this: owned<Work>): void {}
+}
+export function make(): Work { return new Work(); }
+export function closeWork(w: owned<Work>): void { move(w).end(); }`);
+    assert.equal(diagnostic, null);
+    runClient(project, `
+#![deny(unused_must_use, unfulfilled_lint_expectations)]
+#[expect(unused_must_use)]
+fn ignores_result() { library::make(); }
+fn main() {
+    let _ = ignores_result as fn();
+    library::closeWork(library::make());
+}`);
+});
+
+test("equal module paths in different packages qualify only the repeated public items", () => {
+    const source = sourceProject(false);
+    for (const [instance, path, value] of [["alpha", "common", 10], ["beta", "common", 20], ["alpha", "other", 30]]) {
+        const extra = value === 10 ? "export function unique(): int32 { return 1; }" : "";
+        api.addModule(source, instance, path, Buffer.from(`
+export class Box { n: int32; constructor(n: int32) { this.n = n; } }
+export function read(b: Box): int32 { return b.n; }
+export function main(): int32 { return ${value}; }
+${extra}`));
+        api.addRoot(source, instance, path);
+    }
+    const { program, diagnostics } = api.checkSource(source);
+    assert.ok(program, JSON.stringify(diagnostics));
+    const ids = [...api.programEntries(program).keys()];
+    for (const order of [ids, ids.toReversed()]) {
+        const options = api.createOptions();
+        for (const i of order) api.selectEntry(options, i);
+        const { project, diagnostic } = api.emitRust(program, options);
+        assert.equal(diagnostic, null);
+        assert.deepEqual(project.manifest.exports.map(e => e.symbol).sort(), [
+            "other::main", "other::read", "ts0_package_alpha::common::main", "ts0_package_alpha::common::read",
+            "ts0_package_beta::common::main", "ts0_package_beta::common::read", "unique",
+        ]);
+        runClient(project, `
+use library::{types, ts0_package_alpha::common as a, ts0_package_beta::common as b};
+fn main() {
+    let _: fn(&types::ts0_package_alpha::common::Box) -> i32 = a::read;
+    let _: fn(&types::ts0_package_beta::common::Box) -> i32 = b::read;
+    let _: fn(&types::other::Box) -> i32 = library::other::read;
+    assert_eq!((a::main(), b::main(), library::other::main(), library::unique()), (10, 20, 30, 1));
+}`);
+    }
+});
+
+test("an interface read stays a trait reference when an implementation stores a loan", () => {
+    const { project, diagnostic } = emit(`
+export interface Part { value(): int32; }
+class View implements Part {
+    n: mut<int32>;
+    constructor(n: mut<int32>) { this.n = n; }
+    value(): int32 { return this.n; }
+    @drop end(this: mut<View>): void { this.n += 1; }
+}
+export function read(part: Part): int32 { return part.value(); }
+export function run(): int32 {
+    let n: int32 = 1;
+    { const part: Part = new View(n); read(part); }
+    return n;
+}`);
+    assert.equal(diagnostic, null);
+    runClient(project, `
+use library::types::Part;
+use tsonic_runtime::Failure;
+struct Value;
+impl Part for Value {
+    fn call_0(&self) -> Result<i32, Failure> { Ok(41) }
+    fn end(self: Box<Self>) -> Result<(), Failure> { Ok(()) }
+}
+fn main() {
+    tsonic_runtime::start::enter(|| {
+        assert_eq!(library::read(&Value)?, 41);
+        assert_eq!(library::run()?, 2);
+        Ok(())
+    }).unwrap();
+}`);
+});
+
+test("only direct self calls allow the Rust recursion lint, at any result type", () => {
+    const { project, diagnostic } = emit(`
+export function f(): int32 { return f(); }
+export function fail(): never { throw new Error("stop"); }
+export function g(): int32 { return f(); }`);
+    assert.equal(diagnostic, null);
+    const module = project.files.find(file => file.path.endsWith("/m0.rs")).text;
+    assert.equal(module.match(/allow\(unconditional_recursion\)/g)?.length, 1, module);
+    runClient(project, "fn main() { assert!(library::fail().is_err()); }");
 });

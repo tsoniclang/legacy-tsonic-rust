@@ -1,16 +1,20 @@
+import { caller, callerArgument, valueExecutor } from "../../machine/driver.js";
+import type { CallbackExecutor } from "@source/facts";
 import { optionalPayload } from "@program/types/type-contents";
 import { CallbackInput, invokeCallback } from "./callback.js";
-import { localField } from "../../layout/class.js";
+import { initializer } from "../types/packing.js";
+import { fieldPath } from "../../layout/packed.js";
+import { pointerClass } from "../../layout/class.js";
 import type { Id } from "@base/identity/id";
 import { IdList } from "@base/identity/list";
 import { appendRow, createList, type List, rowAt, rowCount } from "@platform/list";
 import { findUnits, scalarAt, sliceUnits, unitLength } from "@platform/strings";
 import type { TypeId } from "@types/rows/type-rows";
-import { structPath } from "../../layout/class.js";
-import { move, type ImplicitlyCopyable, type borrow, type mut, type uint32 } from "@platform/core";
+import { is, move, type ImplicitlyCopyable, type borrow, type mut, type uint32 } from "@platform/core";
 import { Binding } from "../../tree/binding.js";
 import { kindCallable } from "@types/domains/domains";
-import { Callback, Converted, Field, NativeField, ObjectValue, Initializer, Tuple, Method, Adapt, Address, Cast, type Expression, Variable } from "../../tree/expression.js";
+import { errorMode } from "../../selection/links.js";
+import { NativeResult, Builtin, Callback, Converted, Field, NativeField, ObjectValue, Initializer, Tuple, Method, Adapt, Address, Cast, type Expression, Variable } from "../../tree/expression.js";
 import type { Tree } from "../../tree/tree.js";
 import { type Type } from "../../tree/type.js";
 import { contentType, Forms, valueType } from "../types/typing.js";
@@ -28,6 +32,12 @@ export function optionalLoan(tree: Tree, type: Type): boolean {
 function incoming(tree: mut<Tree>, forms: Forms, value: Id<Expression>, form: string, side: Side): Id<Expression> | null {
     const type = side.type;
     if (form === "direct") return emptyArray(type) ? tree.expressions.add(new Method(value, "into_array")) : value;
+    if (form === "copy") {
+        if (type.name !== "&") return null;
+        const child = type.inner;
+        const read = child !== null && emptyArray(tree.types.at(child)) ? tree.expressions.add(new Method(value, "as_array")) : value;
+        return tree.expressions.add(new Adapt(read, "copy"));
+    }
     const target = type.inner;
     if (target !== null && (type.name === "&" || type.name === "&mut") && emptyArray(tree.types.at(target))) {
         if (form === "&") return tree.expressions.add(new Method(value, "as_array"));
@@ -48,6 +58,11 @@ function incoming(tree: mut<Tree>, forms: Forms, value: Id<Expression>, form: st
         return tree.expressions.add(new Address(value, false, true));
     }
     if (form === "&mut") return type.name === "&mut" ? value : null;
+    if (form === "raw-variadic") return type.name === "&mut" ? tree.expressions.add(new Adapt(value, "mut")) : null;
+    if (form === "raw-read" || form === "raw-write" || form === "raw-string") {
+        if (type.name !== (form === "raw-write" ? "&mut" : "&")) return null;
+        return tree.expressions.add(new Adapt(value, form));
+    }
     if (form === "usize" && type.name === "u64") return tree.expressions.add(new Cast(value, "usize"));
     if (form === "isize" && type.name === "i64") return tree.expressions.add(new Cast(value, "isize"));
     const inner = type.inner;
@@ -63,7 +78,6 @@ function outgoing(tree: mut<Tree>, value: Id<Expression>, form: string, type: Ty
     if (form === "direct" || form === "never") return value;
     if (form === "usize" && type.name === "u64") return tree.expressions.add(new Cast(value, "u64"));
     if (form === "isize" && type.name === "i64") return tree.expressions.add(new Cast(value, "i64"));
-    if (form === "char" && type.name === "u32") return tree.expressions.add(new Cast(value, "u32"));
     if (form === "borrow" && type.name === "*const") return tree.expressions.add(new Adapt(value, form));
     if (form === "mut" && type.name === "*mut") return tree.expressions.add(new Adapt(value, form));
     if ((form === "option(borrow)" || form === "option(copy)") && type.name === "Option") return tree.expressions.add(new Adapt(value, form));
@@ -75,11 +89,15 @@ function outgoing(tree: mut<Tree>, value: Id<Expression>, form: string, type: Ty
 }
 
 export class Side implements ImplicitlyCopyable {
+    executor: CallbackExecutor | null;
     readonly id: TypeId;
     readonly type: Type;
     readonly input: boolean;
     readonly temporary: boolean;
-    constructor(id: TypeId, type: Type, input: boolean, temporary: boolean) {
+    readonly close: string | null;
+    constructor(id: TypeId, type: Type, input: boolean, temporary: boolean, close: string | null) {
+        this.executor = null;
+        this.close = close;
         this.temporary = temporary;
         this.id = id;
         this.type = type;
@@ -109,11 +127,79 @@ export function children(text: string, start: uint32): List<string> {
     return move(items);
 }
 
+// A direct binding describes the provider ABI. The owner is a storage
+// choice on this side only. Reuse the ordinary container conversions.
+function ownership(tree: Tree, type: Type): boolean {
+    let current = type;
+    while (current.name === "Vec" || current.name === "Option" || current.name === "") {
+        const inner = current.inner;
+        if (inner === null || emptyArray(current)) return false;
+        current = tree.types.at(inner);
+    }
+    return current.name === "tsonic_runtime::Native";
+}
+
+function directOwner(tree: mut<Tree>, forms: Forms, value: Id<Expression>, side: Side): Id<Expression> | null {
+    const name = side.type.name;
+    if (name !== "tsonic_runtime::Native") {
+        const conversion = name === "Vec" ? "vec(direct)" : name === "Option" ? "option(direct)" : "array(direct)";
+        return convert(tree, forms, value, conversion, side);
+    }
+    if (side.input) return tree.expressions.add(new NativeField(value, 0, false));
+    let fields = new IdList<Expression>();
+    fields.append(value);
+    const run = tree.expressions.run(fields);
+    return tree.expressions.add(new Builtin("tsonic_runtime::Native", run, false));
+}
+
+function iterator(tree: mut<Tree>, forms: Forms, source: Id<Expression>, text: string, side: Side): Id<Expression> | null {
+    const item = forms.program.types.argument(side.id, 0);
+    const type = valueType(tree, forms, item);
+    if (type === null) return null;
+    const local = tree.bindings.add(new Binding(0, null, false, null));
+    let value = tree.expressions.add(new Variable(local));
+    let child = text;
+    const at = findUnits(text, "item-", 0);
+    const fallible = at !== null && at === 0;
+    if (fallible) {
+        const end = findUnits(text, "(", 5);
+        if (end === null) return null;
+        const mode = sliceUnits(text, 5, end);
+        const parts = children(text, end + 1);
+        const call = tree.expressions.at(source);
+        if (mode === null || mode === "none" || !errorMode(mode) || rowCount(parts) !== 1 || !is<NativeResult>(call)) return null;
+        value = tree.expressions.add(new NativeResult(value, mode, call.site));
+        child = rowAt(parts, 0);
+    }
+    const body = convert(tree, forms, value, child, new Side(item, type, false, side.temporary, null));
+    if (body === null) return null;
+    return tree.expressions.add(new Converted(source, local, fallible ? "iterator-result" : "iterator", body, side.close));
+}
+
+function rawAddress(tree: mut<Tree>, forms: Forms, value: Id<Expression>, text: string, side: Side): Id<Expression> | null {
+    if (text === "raw-address" || text === "raw-const") {
+        if (!side.input || !pointerClass(forms.program, side.id)) return null;
+        return tree.expressions.add(new Adapt(value, text));
+    }
+    const item = optionalPayload(forms.program, side.id);
+    if (item === null || !pointerClass(forms.program, item)) return null;
+    if (text === "raw-output") {
+        if (!side.input || side.type.name !== "&mut") return null;
+    } else if (side.input) {
+        return tree.expressions.add(new Adapt(value, text === "raw-result" ? "raw-store" : "raw-store-const"));
+    }
+    return tree.expressions.add(new Adapt(value, text));
+}
+
 export function convert(tree: mut<Tree>, forms: Forms, value: Id<Expression>, text: string, side: Side): Id<Expression> | null {
     if (side.input && (text === "Fn" || text === "FnOnce" || text === "FnMut")) {
         const direct = createList<string>();
-        return callback(tree, forms, side.id, new CallbackInput(value, side.type.name !== "&", direct));
+        return callback(tree, forms, side.id, new CallbackInput(value, side.type.name !== "&", direct, side.executor));
     }
+    if (text === "raw-address" || text === "raw-const" || text === "raw-output" || text === "raw-result" || text === "raw-constant") {
+        return rawAddress(tree, forms, value, text, side);
+    }
+    if (text === "direct" && ownership(tree, side.type)) return directOwner(tree, forms, value, side);
     const simple = side.input ? incoming(tree, forms, value, text, side) : outgoing(tree, value, text, side.type);
     if (simple !== null) return simple;
     const at = findUnits(text, "(", 0);
@@ -125,7 +211,7 @@ export function convert(tree: mut<Tree>, forms: Forms, value: Id<Expression>, te
     const items = children(text, at + 1);
     if (rowCount(items) === 0) return null;
     if (side.input && (spelling === "Fn" || spelling === "FnOnce" || spelling === "FnMut")) {
-        return callback(tree, forms, side.id, new CallbackInput(value, side.type.name !== "&", items));
+        return callback(tree, forms, side.id, new CallbackInput(value, side.type.name !== "&", items, side.executor));
     }
     if (spelling === "tuple" || spelling === "range") return product(tree, forms, value, side, new Parts(items, spelling === "range"));
     if (rowCount(items) !== 1) return null;
@@ -139,8 +225,10 @@ export function convert(tree: mut<Tree>, forms: Forms, value: Id<Expression>, te
         return outgoing(tree, raw, child, side.type);
     }
     const name = side.type.name;
+    if (spelling === "iterator" && !side.input && name === "tsonic_runtime::sequence::Sequence") {
+        return iterator(tree, forms, value, child, side);
+    }
     if (spelling === "vec" && name === "Vec" || spelling === "array" && name === "" ||
-        spelling === "iterator" && !side.input && name === "tsonic_runtime::sequence::Sequence" ||
         spelling === "option" && name === "Option") {
         const item = spelling === "option" ? optionalPayload(forms.program, side.id) : forms.program.types.argument(side.id, 0);
         if (item === null) return null;
@@ -148,11 +236,11 @@ export function convert(tree: mut<Tree>, forms: Forms, value: Id<Expression>, te
         if (type === null) return null;
         const local = tree.bindings.add(new Binding(0, null, false, null));
         const variable = tree.expressions.add(new Variable(local));
-        const body = convert(tree, forms, variable, child, new Side(item, type, side.input, side.temporary));
+        const body = convert(tree, forms, variable, child, new Side(item, type, side.input, side.temporary, null));
         if (body === null) return null;
         const empty = spelling === "array" && emptyArray(side.type);
         const source = empty && side.input ? tree.expressions.add(new Method(value, "into_array")) : value;
-        const result = tree.expressions.add(new Converted(source, local, spelling, body));
+        const result = tree.expressions.add(new Converted(source, local, spelling, body, side.close));
         return empty && !side.input ? tree.expressions.add(new Adapt(result, "empty-array")) : result;
     }
     return null;
@@ -191,18 +279,21 @@ function product(tree: mut<Tree>, forms: Forms, value: Id<Expression>, side: Sid
         const id = forms.program.field(forms.program.at(rows, j)).type;
         const type = valueType(tree, forms, id);
         if (type === null) return null;
-        const field = side.input ? tree.expressions.add(new Field(source, localField(j)))
+        const field = side.input ? tree.expressions.add(new Field(source, fieldPath(forms.program, forms.layout.fields, side.id, j)))
             : tree.expressions.add(new NativeField(source, i, parts.range));
-        const part = convert(tree, forms, field, child, new Side(id, type, side.input, side.temporary));
+        const part = convert(tree, forms, field, child, new Side(id, type, side.input, side.temporary, null));
         if (part === null) return null;
         if (side.input) args.append(part);
-        else fields.append(tree.initializers.add(new Initializer(localField(j), part)));
+        else {
+            const stored = initializer(tree, forms, side.id, j, part);
+            fields.append(tree.initializers.add(stored));
+        }
     }
     const values = tree.expressions.run(args);
     const initializers = tree.initializers.run(fields);
     const body = side.input ? tree.expressions.add(new Tuple(values))
-        : tree.expressions.add(new ObjectValue(structPath(side.id), initializers, false));
-    return tree.expressions.add(new Converted(value, local, "product", body));
+        : tree.expressions.add(new ObjectValue(forms.layout.structs.path(side.id), initializers, false));
+    return tree.expressions.add(new Converted(value, local, "product", body, null));
 }
 
 // The native caller supplies values in the reverse direction of an
@@ -250,9 +341,18 @@ function callback(tree: mut<Tree>, forms: Forms, type: TypeId, input: CallbackIn
         names.append(name);
         const variable = tree.expressions.add(new Variable(name));
         const conversion = rowCount(conversions) === 0 ? "direct" : rowAt(conversions, i);
-        const part = argument(tree, forms, variable, conversion, new Side(field, expected, false, true));
+        const part = argument(tree, forms, variable, conversion, new Side(field, expected, false, true, null));
         if (part === null) return null;
         args.append(part);
+    }
+    const source = input.executor;
+    const needs = valueExecutor(forms.layout.selection, type);
+    if (source !== null && !source.fresh) {
+        const receiver = caller(tree);
+        names.append(receiver);
+        if (needs) args.append(tree.read(receiver));
+    } else if (needs && source === null) {
+        callerArgument(tree, args);
     }
     const local = tree.bindings.add(new Binding(0, "callback", false, null));
     const call = invokeCallback(tree, local, input.owned, args);
@@ -260,7 +360,7 @@ function callback(tree: mut<Tree>, forms: Forms, type: TypeId, input: CallbackIn
     const output = forms.program.types.resultType(type);
     const expectedResult = valueType(tree, forms, output);
     if (expectedResult === null) return null;
-    const result = convert(tree, forms, call, last, new Side(output, expectedResult, true, false));
+    const result = convert(tree, forms, call, last, new Side(output, expectedResult, true, false, null));
     if (result === null) return null;
     const bindings = tree.bindings.run(names);
     return tree.expressions.add(new Callback(input.source, local, bindings, result, input.owned));

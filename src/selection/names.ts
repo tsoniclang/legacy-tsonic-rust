@@ -1,6 +1,8 @@
 import { rustUnstable, combiningOrder, pairOffsets, pairTails } from "./identifiers.js";
 import { has, numberAt, rowOf } from "@base/text/scalar-rows";
-import type { uint32 } from "@platform/core";
+import { Error, type mut, type uint32 } from "@platform/core";
+import { TextIndex } from "@base/text/text-index";
+import { Uint32Vector } from "@base/identity/uint32-vector";
 import { startsAt, findUnits, sliceUnits, scalarAt, unitLength } from "@platform/strings";
 import { unitWidth } from "@platform/text";
 import { validPath } from "./links.js";
@@ -12,6 +14,9 @@ export function functionName(id: InstanceId): string { return concat("f", decima
 
 export function externalName(id: ExternalId): string { return concat("external_", decimal(id.position)); }
 
+export function externalWalk(id: ExternalId): string { return concat(externalName(id), "_walk"); }
+
+export function supplierTag(id: TypeId): string { return concat("From", decimal(id.position)); }
 export function arrowName(id: TypeId): string { return concat("Function_", decimal(id.position)); }
 export function arrowPath(id: TypeId): string { return concat("crate::tsonic_types::", arrowName(id)); }
 export function closureName(id: ClosureId): string { return concat("closure_", decimal(id.position)); }
@@ -68,13 +73,20 @@ export function publicWord(text: string): string {
     return result;
 }
 
+export function validModulePrefix(text: string): boolean {
+    return text === "" || (startsAt(text, 0, "ts0_") && findUnits(text, ":", 0) === null && validPath(text) && stable(text));
+}
+
 export function publicIdentifier(text: string): string {
-    const word = publicWord(text);
+    return identifier(publicWord(text));
+}
+
+function identifier(word: string): string {
     const keywords = " as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while abstract become box do final gen macro override priv try typeof unsized virtual yield ";
     return findUnits(keywords, concat(" ", concat(word, " ")), 0) === null ? word : concat("r#", word);
 }
 
-export function qualified(path: string, name: string): string {
+export function qualified(path: string, identifier: string): string {
     let result = "";
     let start: uint32 = 0;
     for (;;) {
@@ -83,7 +95,53 @@ export function qualified(path: string, name: string): string {
         const suffix = end === null && limit >= start + 3 && startsAt(path, limit - 3, ".ts");
         const part = sliceUnits(path, start, suffix ? limit - 3 : limit);
         if (part !== null) result = concat(result, concat(publicIdentifier(part), "::"));
-        if (end === null) return concat(result, publicIdentifier(name));
+        if (end === null) return concat(result, identifier);
         start = end + 1;
+    }
+}
+
+// A source spelling is protected before the first suffix is chosen.
+// Remember where each collision search stopped for many closed instances.
+export class RustNames {
+    private reserved: TextIndex;
+    private used: TextIndex;
+    private next: Uint32Vector;
+
+    constructor() {
+        this.reserved = new TextIndex(0xffff_fff0);
+        this.used = new TextIndex(0xffff_fff0);
+        this.next = new Uint32Vector(0xffff_fff0);
+    }
+
+    reserve(this: mut<RustNames>, scope: string, source: string): void {
+        const index = this.reserved.intern(concat(scope, concat("::", publicWord(source))));
+        if (index === null) throw new Error("Rust name limit");
+        this.next.extend(index + 1);
+    }
+
+    occupy(this: mut<RustNames>, scope: string, name: string): void {
+        if (this.used.intern(concat(scope, concat("::", name))) === null) throw new Error("Rust name limit");
+    }
+
+    claim(this: mut<RustNames>, scope: string, source: string): string {
+        return this.prefixed(scope, source, "");
+    }
+
+    prefixed(this: mut<RustNames>, scope: string, source: string, stem: string): string {
+        const word = publicWord(source);
+        const prefix = concat(scope, "::");
+        const index = this.reserved.lookup(concat(prefix, word));
+        if (index === null) throw new Error("Missing Rust source name");
+        let suffix = this.next.at(index);
+        for (;;) {
+            const name = suffix === 0 ? word : concat(word, concat("_", decimal(suffix)));
+            const key = concat(prefix, name);
+            const available = suffix === 0 || this.reserved.lookup(key) === null;
+            suffix = suffix === 0 ? 2 : suffix + 1;
+            if (!available || this.used.lookup(key) !== null) continue;
+            this.occupy(scope, name);
+            this.next.replace(index, suffix);
+            return stem === "" ? identifier(name) : concat(stem, name);
+        }
     }
 }

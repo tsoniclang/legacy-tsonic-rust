@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+
+export const heap = `#[path = ${JSON.stringify(fileURLToPath(new URL("./heap.rs", import.meta.url)))}] pub mod heap;
+use std::sync::atomic::Ordering::Relaxed;`;
 
 export const runtime = process.env.TSONIC_RUST_TEST_RUNTIME ?? fileURLToPath(new URL("../../dist/runtime", import.meta.url));
 
@@ -41,15 +44,29 @@ panic = "abort"
     return folder;
 }
 
-function target(folder) {
+export function target(folder) {
     return process.env.CARGO_TARGET_DIR ? resolve(process.env.CARGO_TARGET_DIR) : join(folder, "target");
 }
 
-export function execute(cwd, tool, args, env = {}) {
-    const child = spawnSync(tool, args, {
+function settings(cwd, env) {
+    return {
         cwd, encoding: "utf8", timeout: 120_000, maxBuffer: 32 * 1024 * 1024,
         env: { ...process.env, CARGO_BUILD_JOBS: process.env.CARGO_BUILD_JOBS ?? "1", CARGO_TARGET_DIR: target(cwd), ...env },
+    };
+}
+
+export function executeAsync(cwd, tool, args, env = {}) {
+    return new Promise((resolve, reject) => {
+        const child = execFile(tool, args, settings(cwd, env), (error, stdout, stderr) => {
+            if (error && (error.killed || error.signal || !Number.isInteger(error.code))) return reject(error);
+            resolve({ status: error?.code ?? 0, stdout, stderr });
+        });
+        child.stdin.end();
     });
+}
+
+export function execute(cwd, tool, args, env = {}) {
+    const child = spawnSync(tool, args, settings(cwd, env));
     if (child.error) throw child.error;
     assert.equal(child.signal, null, child.stderr);
     return child;
@@ -65,9 +82,9 @@ export function build(folder, release, name = "application") {
 
 // Only a diagnostic belonging to a generated case can be isolated. A
 // failure of Cargo, the runtime or the driver must fail the whole build.
-export function buildCalls(folder, release) {
+export function buildCalls(folder, release, checkOnly) {
     const profile = release ? ["--release"] : [];
-    const built = execute(folder, "cargo", ["build", "--keep-going", "--quiet", "--offline", "--message-format=json", ...profile]);
+    const built = execute(folder, "cargo", [checkOnly ? "check" : "build", "--keep-going", "--quiet", "--offline", "--message-format=json", ...profile]);
     const rejected = new Map();
     const other = [];
     for (const line of built.stdout.split("\n")) {
@@ -87,7 +104,7 @@ export function buildCalls(folder, release) {
     return { executable: join(target(folder), release ? "release" : "debug", "calls") };
 }
 
-export function runClient(project, client) {
+export function runClient(project, client, release = false) {
     const dir = mkdtempSync(join(tmpdir(), "rust-public-"));
     function write(name, text) {
         const file = join(dir, name);
@@ -114,6 +131,6 @@ library = { path = "library" }
 ${dependency}
 `);
     write("src/main.rs", client);
-    const result = execute(dir, "cargo", ["run", "--quiet", "--offline"]);
+    const result = execute(dir, build(dir, release, "public_client"), []);
     assert.equal(result.status, 0, result.stderr);
 }

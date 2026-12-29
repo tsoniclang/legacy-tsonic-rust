@@ -16,6 +16,59 @@ export class Document {
         this.json = move(json);
     }
 
+    coreAliases(result: mut<Map<string, string>>): void {
+        const j: borrow<Json> = this.json;
+        for (const row of j.children(j.get(j.root, "index"))) {
+            const inner = this.inner(row);
+            if (j.key(inner) !== "type_alias" || j.field(row, "crate_id") !== "0") continue;
+            if (j.first(j.get(j.get(inner, "generics"), "params")) !== 0) continue;
+            const primitive = j.field(j.get(inner, "type"), "primitive");
+            if (!primitive.isEmpty) result.set(this.canonical(j.field(row, "id")), primitive);
+        }
+    }
+
+    usesCoreAliases(): boolean {
+        const j: borrow<Json> = this.json;
+        for (const row of j.children(j.get(j.root, "paths"))) {
+            if (j.field(row, "kind") !== "type_alias") continue;
+            if (j.text(j.first(j.get(row, "path"))) === "core") return true;
+        }
+        return false;
+    }
+
+    // Keep aliases of a raw pointer transparent to every projection.
+    pointer(type: uint32): uint32 {
+        const j: borrow<Json> = this.json;
+        let row = j.first(type);
+        if (j.key(row) === "raw_pointer") return row;
+        if (j.key(row) !== "resolved_path") return 0;
+        let seen = new Set<string>();
+        while (j.key(row) === "resolved_path") {
+            const id = j.field(row, "id");
+            const alias = this.inner(this.item(id));
+            if (j.key(alias) !== "type_alias" || j.first(j.get(j.get(alias, "generics"), "params")) !== 0) return 0;
+            if (!seen.add(id)) return 0;
+            row = j.first(j.get(alias, "type"));
+        }
+        return j.key(row) === "raw_pointer" ? row : 0;
+    }
+
+    primitive(id: string, aliases: Map<string, string>): string {
+        const j: borrow<Json> = this.json;
+        let current = id;
+        let visited = new Set<string>();
+        while (!current.isEmpty && visited.add(current)) {
+            const inner = this.inner(this.item(current));
+            if (inner === 0) return aliases.get(this.canonical(current)) ?? "";
+            if (j.key(inner) !== "type_alias" || j.first(j.get(j.get(inner, "generics"), "params")) !== 0) return "";
+            const target = j.get(inner, "type");
+            const scalar = j.field(target, "primitive");
+            if (!scalar.isEmpty) return scalar;
+            current = j.field(j.get(target, "resolved_path"), "id");
+        }
+        return "";
+    }
+
     item(id: string): uint32 { return this.index.get(id) ?? 0; }
     inner(item: uint32): uint32 { return this.json.first(this.json.get(item, "inner")); }
     kind(id: string): string { return this.json.field(this.paths.get(id) ?? 0, "kind"); }

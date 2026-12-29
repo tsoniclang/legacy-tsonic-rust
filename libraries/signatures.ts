@@ -39,7 +39,7 @@ export function nameOf(j: Json, pair: uint32, position: uint32): string {
 }
 
 export function spelling(name: string): string {
-    const keywords = " abstract as async await break case catch class const continue debugger default delete do else enum export extends false finally for from function if implements import in instanceof interface let new null of package private protected public return static super switch this throw true try type typeof var void while with yield ";
+    const keywords = " arguments await break case catch class const continue debugger default delete do else enum eval export extends false finally for function if implements import in instanceof interface let new null package private protected public return static super switch this throw true try typeof var void while with yield ";
     return keywords.split(" " + name + " ").count > 1 ? name + "_" : name;
 }
 
@@ -50,10 +50,12 @@ export function scalar(name: string): string {
     if (name === "i8") { return "int8"; }
     if (name === "i16") { return "int16"; }
     if (name === "i32") { return "int32"; }
+    if (name === "i128") { return "int128"; }
     if (name === "i64") { return "int64"; }
     if (name === "u8") { return "uint8"; }
     if (name === "u16") { return "uint16"; }
     if (name === "u32") { return "uint32"; }
+    if (name === "u128") { return "uint128"; }
     if (name === "u64") { return "uint64"; }
     return "";
 }
@@ -120,4 +122,95 @@ export function projection(doc: Document, owner: uint32, row: uint32): uint32 {
         }
     }
     return result;
+}
+
+// Rustdoc also indexes implementations on the trait's argument types.
+export function onType(doc: Document, implementation: uint32, item: uint32): boolean {
+    const j: borrow<Json> = doc.json;
+    const target = j.get(implementation, "for");
+    const primitive = j.field(target, "primitive");
+    if (!primitive.isEmpty) {
+        const inner = doc.inner(item);
+        return j.key(inner) === "primitive" && j.field(inner, "name") === primitive;
+    }
+    const path = j.get(target, "resolved_path");
+    return path !== 0 && doc.item(j.field(path, "id")) === item;
+}
+
+export function qualifiedTrait(j: Json, trait: uint32, name: string): string {
+    if (name.isEmpty) return "";
+    let parameters: string[] = [];
+    const angle = j.get(j.get(trait, "args"), "angle_bracketed");
+    for (const arg of j.children(j.get(angle, "args"))) {
+        if (j.get(arg, "type") !== 0) parameters.add("_");
+    }
+    return parameters.count === 0 ? name : name + "<" + parameters.join(",") + ">";
+}
+
+export class Form {
+    dependencies: string[];
+    text: string;
+    conversion: string;
+    error: string;
+    immediate: string;
+    failure: string;
+    itemFailure: string;
+    origin: string;
+    binder: string;
+    typeArguments: string[];
+    payload: string;
+    waits: boolean;
+    copy: boolean;
+    lock: string;
+    callback: string;
+    staticBound: boolean;
+    sendBound: boolean;
+    pointer: boolean;
+
+    constructor(text: string, conversion: string) {
+        this.dependencies = [];
+        this.text = text;
+        this.conversion = conversion;
+        this.error = "";
+        this.immediate = "none";
+        this.failure = "none";
+        this.itemFailure = "";
+        this.origin = "";
+        this.binder = "";
+        this.typeArguments = [];
+        this.payload = "";
+        this.waits = false;
+        this.copy = false;
+        this.lock = "";
+        this.callback = "";
+        this.staticBound = false;
+        this.sendBound = false;
+        this.pointer = false;
+    }
+}
+
+export function missing(reason: string): Form {
+    let form = new Form("", "");
+    form.error = reason;
+    return move(form);
+}
+
+export function direct(text: string, copy: boolean): Form {
+    let form = new Form(text, "direct");
+    form.copy = copy;
+    return move(form);
+}
+
+export function lockInput(identity: string, payload: owned<Form>): Form {
+    if (!payload.error.isEmpty) return move(payload);
+    if (payload.conversion !== "direct" && !payload.conversion.startsWith("param(")) {
+        return missing("the lock must borrow its original payload representation");
+    }
+    const label = identity === "tsonic_runtime::mutex::Mutex" ? "Mutex" : "Guard";
+    payload.lock = label;
+    payload.text = label + "<" + payload.text + ">";
+    payload.binder = "";
+    payload.copy = false;
+    payload.conversion = "direct";
+    return move(payload);
 }

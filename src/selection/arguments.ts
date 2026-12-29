@@ -8,7 +8,7 @@ import { Refusal, siteOf } from "@program/targets/refusal";
 import { kindSlice, kindStaticValue } from "@types/domains/domains";
 import type { TypeId } from "@types/rows/type-rows";
 import type { Layout } from "../layout/layout.js";
-import { bindingType } from "@program/types/type-contents";
+import { bindingType, type TypeContents } from "@program/types/type-contents";
 import { concat, decimal } from "../platform/format.js";
 import type { OutputStructs } from "./structs.js";
 
@@ -92,6 +92,18 @@ function satisfies(program: Program, layout: Layout, type: TypeId, trait: string
     if (kind.same(kindStaticValue)) return false;
     const row: borrow<ClassLayout | null> = program.classLayout(type);
     const id = row === null ? null : row.form.external;
+    const role = row === null ? "" : row.form.runtime ?? "";
+    if ((trait === "core::marker::Send" || trait === "core::marker::Sync") && program.threadBound(type)) return false;
+    if (role === "io.endpoint" || role === "io.lease" || role === "thread.handle") {
+        if (trait === "core::marker::Send") return program.sendable(type);
+        if (trait === "core::marker::Sync") return program.shareable(type);
+        if (trait === "core::marker::Sized" || trait === "'static") return true;
+        return role === "io.endpoint" && (trait === "core::cmp::PartialEq" || (trait === "core::clone::Clone" && program.copies(type)));
+    }
+    if (role === "pointer.Pointer") {
+        if (trait === "core::marker::Copy" || trait === "core::clone::Clone") return program.copies(type);
+        return trait === "core::cmp::PartialEq" || trait === "core::marker::Sized" || trait === "'static";
+    }
     if (id !== null && (trait === "core::marker::Copy" || trait === "core::clone::Clone")) {
         const allowed = program.copies(type);
         return allowed !== null && allowed && (trait === "core::clone::Clone" ? cloneable(program, layout, type, id, bounds) : bounds.conforms(id, trait));
@@ -122,11 +134,22 @@ function releaseProblem(position: uint32): string {
 
 function problem(program: Program, layout: Layout, type: TypeId | null, bound: TypeBound, bounds: Bounds): string | null {
     if (type === null) return concat("Missing native parameter ", decimal(bound.position));
-    if (bound.actual && layout.releasing.has(type)) return releaseProblem(bound.position);
+    if (bound.actual && layout.selection.endWork(type)) return releaseProblem(bound.position);
     if (satisfies(program, layout, type, bound.trait, bounds)) return null;
     const row: borrow<ClassLayout | null> = program.classLayout(type);
     const name = row === null ? concat("argument ", decimal(bound.position)) : row.name;
     return concat(name, concat(" requires ", bound.trait));
+}
+
+// The provider owns only what the checked fields retain. In particular,
+// a private loan is not an obligation to end the borrowed value.
+function retained(layout: Layout, type: TypeId): boolean {
+    const contents: borrow<TypeContents> = layout.selection.contents;
+    for (let i = contents.first(type); i !== 0; i = contents.next(i)) {
+        const edge = contents.edge(i);
+        if (edge.owned && layout.selection.endWork(edge.type)) return true;
+    }
+    return false;
 }
 
 export function checkArguments(program: Program, layout: Layout, providers: Providers, structs: OutputStructs, bounds: Bounds): Refusal | null {
@@ -136,19 +159,19 @@ export function checkArguments(program: Program, layout: Layout, providers: Prov
         if (row === null) continue;
         const external = row.form.external;
         if (external === null) continue;
-        if (row.form.compares && !bounds.conforms(external, "core::cmp::PartialEq")) {
+        if (row.form.compares && !satisfies(program, layout, type, "core::cmp::PartialEq", bounds)) {
             return new Refusal("RUST_LINK", concat(row.name, " requires Rust PartialEq for native identity"), siteOf(program, row.origin));
         }
         // An explicit native declaration supplies the semantics of the
         // copy. The representation must also implement the operation.
-        if (program.copies(type) && !cloneable(program, layout, type, external, bounds)) {
+        if (program.copies(type) && !satisfies(program, layout, type, "core::clone::Clone", bounds)) {
             return new Refusal("RUST_LINK", concat(row.name, " requires Rust Clone for its copy contract"), siteOf(program, row.origin));
         }
-        const count = program.types.argumentCount(type);
-        for (let j: uint32 = 0; j < count; j += 1) {
-            if (!layout.releasing.has(program.types.argument(type, j))) continue;
-            return new Refusal("RUST_LINK", concat(row.name, concat(": ", releaseProblem(j))), siteOf(program, row.origin));
+        if (retained(layout, type)) {
+            const reason = concat(row.name, ": Rust Drop cannot perform the planned release of a retained item");
+            return providers.classProblem(program, layout.selection, type, reason);
         }
+        const count = program.types.argumentCount(type);
         for (let j: uint32 = 0; j < rowCount(bounds.required); j += 1) {
             const bound: borrow<TypeBound> = rowAt(bounds.required, j);
             const id = bound.id;

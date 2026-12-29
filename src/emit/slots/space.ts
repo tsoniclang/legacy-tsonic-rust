@@ -1,3 +1,4 @@
+import type { Uses } from "../frame/source.js";
 import { IdList } from "@base/identity/list";
 import { type Action, type ActionId, ByFlag, Possible, type Release, RunEnd, Select, type Waiting } from "@core/bodies/release";
 import type { TypeId } from "@types/rows/type-rows";
@@ -17,6 +18,12 @@ import { createList, type List, appendRow } from "@platform/list";
 import type { Retained } from "@program/targets/control/releases";
 import type { Tree } from "../../tree/tree.js";
 import type { Frame } from "../frame/frame.js";
+
+// This is an occupant proof, independent of the other values of its type.
+function emptyEnvironment(code: Verified, place: PlaceId): boolean {
+    const supplier = code.end(place);
+    return supplier !== null && supplier.closure === null;
+}
 
 // A match on the saved continuation cannot prove which earlier move ran.
 // Walk only the supplied cleanup suffixes, once per action. The selected
@@ -40,7 +47,7 @@ function resumed(code: Verified, layout: Layout, manual: mut<Uint32Vector>): voi
         } else if (is<RunEnd>(work)) {
             const release = code.release(work.step);
             const root = code.body.place(release.place).root;
-            if (is<Id<Slot>>(root) && layout.releasing.has(release.type)) manual.replace(root.position, 1);
+            if (is<Id<Slot>>(root) && layout.releasing.has(release.type) && !emptyEnvironment(code, release.place)) manual.replace(root.position, 1);
         }
     }
 }
@@ -51,15 +58,21 @@ function enqueue(actions: mut<IdList<Action>>, seen: mut<Uint32Vector>, id: Acti
     actions.append(id);
 }
 
-// Rust cannot relate a conditional move to a separate boolean.
-export function manualSlots(code: Verified, layout: Layout): Uint32Vector {
+// Rust tracks native destruction through a conditional move. An explicit
+// end still needs separate storage because Rust cannot relate it to a flag.
+export function manualSlots(code: Verified, layout: Layout, uses: Uses): Uint32Vector {
     let manual = zeros(code.body.slotCount());
     resumed(code, layout, manual);
     for (let i: uint32 = 0; i < code.releaseCount(); i += 1) {
         const step = code.release(new Id<Release>(i));
-        if (!is<ByFlag>(step.when)) continue;
-        const root = code.body.place(step.place).root;
-        if (is<Id<Slot>>(root)) manual.replace(root.position, 1);
+        if (!is<ByFlag>(step.when) || emptyEnvironment(code, step.place)) continue;
+        const path = code.body.place(step.place);
+        const root = path.root;
+        if (!is<Id<Slot>>(root)) continue;
+        const slot = code.body.slot(root);
+        if (step.plain && path.steps.count === 0 && slot.content.owned() && slot.type.same(step.type)
+            && !layout.releasing.has(step.type) && !layout.selection.contents.finish(step.type)) continue;
+        manual.replace(root.position, 1);
     }
     for (let i: uint32 = 0; i < code.waitingCount(); i += 1) {
         const reason = code.waiting(new Id<Waiting>(i)).reason;
@@ -69,7 +82,7 @@ export function manualSlots(code: Verified, layout: Layout): Uint32Vector {
     }
     for (let id = code.nextReached(0); id !== null; id = code.nextReached(id.position + 1)) {
         const op = code.body.row(id).operation;
-        if (is<Begin>(op)) manual.replace(op.result.position, 2);
+        if (is<Begin>(op) && uses.fieldsAt(id) === null) manual.replace(op.result.position, 2);
     }
     return move(manual);
 }
@@ -80,8 +93,9 @@ export function keptStorage(code: Verified, frame: Frame, tree: Tree): List<Reta
         const step = code.release(new Id<Release>(i));
         const root = code.body.place(step.place).root;
         if (!is<Id<Slot>>(root)) continue;
-        if (frame.building(root) && frame.assembled) continue;
-        if (frame.building(root) || tree.bindings.at(frame.name(root)).manual || frame.layout.releasing.has(step.type)) {
+        const explicit = frame.layout.releasing.has(step.type) && !emptyEnvironment(code, step.place);
+        const storage = frame.building(root) ? !frame.assembled : tree.bindings.at(frame.name(root)).manual;
+        if (storage || explicit) {
             appendRow<Retained>(kept, step.place);
         }
     }

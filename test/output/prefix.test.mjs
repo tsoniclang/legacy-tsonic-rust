@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { runClient } from "../support/build.mjs";
+import { heap, runClient } from "../support/build.mjs";
 import { emit } from "./source.mjs";
 
 const marker = `
@@ -44,13 +44,12 @@ test("granted text and list prefixes grow linearly and end every owner on either
         exercise("text", ' = ""', 's = s + (last || i % 2 === 0 ? part(fail) : ".");', "s.byteCount") +
         exercise("list", ": int32[] = []", "s = [...s, item(fail)];", "s.count"));
     assert.equal(diagnostic, null);
-    const heap = readFileSync(new URL("../support/heap.rs", import.meta.url), "utf8");
     runClient(project, `
 ${heap}
 fn run(grow: fn(u32, i32) -> u32, n: u32, when: i32) -> usize {
-    let before = REQUESTED.load(Relaxed);
+    let before = heap::REQUESTED.load(Relaxed);
     let observed = grow(n, when);
-    let allocated = REQUESTED.load(Relaxed) - before;
+    let allocated = heap::REQUESTED.load(Relaxed) - before;
     let installed = if when == 1 { n - 1 } else { n };
     assert_eq!(observed / 10000, installed);
     assert_eq!(observed % 10000, n);
@@ -63,6 +62,69 @@ fn main() {
             let large = run(grow, 1024, when);
             assert!(small > 0 && large <= 3 * small, "{small} -> {large}");
         }
+    }
+}`);
+});
+
+test("scalar list growth allocates only the destination buffers and keeps the old prefix on failure", () => {
+    const { project, diagnostic } = emit(marker + `
+export function grow(n: int32, fail: boolean): int32[] {
+    let xs: int32[] = [];
+    try {
+        for (let i: int32 = 0; i < n; i += 1) {
+            xs = [...xs, i, item(fail && i === 2)];
+        }
+    } catch (e) {}
+    return move(xs);
+}`);
+    assert.equal(diagnostic, null);
+    runClient(project, `
+${heap}
+fn main() {
+    let before = heap::ALLOCATIONS.load(Relaxed);
+    let xs = library::grow(1024, false);
+    let allocations = heap::ALLOCATIONS.load(Relaxed) - before;
+    assert_eq!(xs.len(), 2048);
+    for i in 0..1024 { assert_eq!(&xs[2*i..2*i+2], &[i as i32, 42]); }
+    assert!(allocations <= 12, "{allocations} allocations");
+    assert_eq!(library::grow(5, true), [0, 42, 1, 42]);
+}`);
+});
+
+test("later operands see the old list and a changing operand preserves the copied prefix", () => {
+    const { project, diagnostic } = emit(`
+function change(xs: mut<int32[]>): int32 { xs.add(9); return int32(xs.count); }
+export function read(): int32[] {
+    let xs: int32[] = [2];
+    xs = [...xs, 4, int32(xs.count)];
+    return move(xs);
+}
+export function write(): int32[] {
+    let xs: int32[] = [2];
+    xs = [...xs, 4, change(xs)];
+    return move(xs);
+}`);
+    assert.equal(diagnostic, null);
+    runClient(project, `fn main() {
+        assert_eq!(library::read(), [2, 4, 1]);
+        assert_eq!(library::write(), [2, 4, 2]);
+    }`);
+});
+
+test("joining a single text suffix allocates only the geometric destination buffers", () => {
+    const growth = readFileSync(new URL("../test/cost/growth.ts", import.meta.resolve("@tsonic/host/build")), "utf8");
+    const { project, diagnostic } = emit(growth);
+    assert.equal(diagnostic, null);
+    runClient(project, `
+${heap}
+fn main() {
+    let piece = tsonic_runtime::Text::from("x");
+    for grow in [library::localText, library::fieldText] {
+        let before = heap::REQUESTED.load(Relaxed);
+        assert_eq!(grow(4096, &piece), 4096);
+        let size = heap::REQUESTED.load(Relaxed) - before;
+        assert!(size > 0 && size < 3 * 4096, "allocated {size} bytes");
+        assert_eq!(piece.as_str(), "x");
     }
 }`);
 });

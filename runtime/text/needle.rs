@@ -1,15 +1,14 @@
+#![forbid(unsafe_code)]
+
 // Stable Rust accepts char and &str in str methods but does not expose
 // their Pattern bound. Keep the two implementations local to the runtime.
 use crate::Text;
 
 pub trait Needle: Copy {
     fn byte_len(self) -> usize;
-    fn occurs_in(self, text: &str) -> bool;
     fn prefix_of(self, text: &str) -> bool;
-    fn suffix_of(self, text: &str) -> bool;
     fn first_in(text: &str, needle: Self) -> Option<usize>;
     fn last_in(self, text: &str) -> Option<usize>;
-    fn parts(self, text: &str) -> impl Iterator<Item = &str>;
     fn occurrences(self, text: &str) -> impl Iterator<Item = (usize, &str)>;
 }
 
@@ -17,17 +16,11 @@ impl Needle for char {
     #[inline]
     fn byte_len(self) -> usize { self.len_utf8() }
     #[inline]
-    fn occurs_in(self, text: &str) -> bool { text.contains(self) }
-    #[inline]
     fn prefix_of(self, text: &str) -> bool { text.starts_with(self) }
-    #[inline]
-    fn suffix_of(self, text: &str) -> bool { text.ends_with(self) }
     #[inline]
     fn first_in(text: &str, needle: Self) -> Option<usize> { text.find(needle) }
     #[inline]
     fn last_in(self, text: &str) -> Option<usize> { text.rfind(self) }
-    #[inline]
-    fn parts(self, text: &str) -> impl Iterator<Item = &str> { text.split(self) }
     #[inline]
     fn occurrences(self, text: &str) -> impl Iterator<Item = (usize, &str)> { text.match_indices(self) }
 }
@@ -36,11 +29,7 @@ impl Needle for &Text {
     #[inline]
     fn byte_len(self) -> usize { self.len() }
     #[inline]
-    fn occurs_in(self, text: &str) -> bool { text.contains(self.as_str()) }
-    #[inline]
     fn prefix_of(self, text: &str) -> bool { text.starts_with(self.as_str()) }
-    #[inline]
-    fn suffix_of(self, text: &str) -> bool { text.ends_with(self.as_str()) }
     #[inline]
     fn first_in(text: &str, needle: Self) -> Option<usize> {
         if let [byte] = needle.as_bytes() { text.find(char::from(*byte)) }
@@ -52,14 +41,12 @@ impl Needle for &Text {
         else { text.rfind(self.as_str()) }
     }
     #[inline]
-    fn parts(self, text: &str) -> impl Iterator<Item = &str> { text.split(self.as_str()) }
-    #[inline]
     fn occurrences(self, text: &str) -> impl Iterator<Item = (usize, &str)> { text.match_indices(self.as_str()) }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::{Text, position::*, split::*, words::*};
+    use crate::{Text, position::*, split::*};
 
     #[test]
     fn scalar_and_text_agree_at_all_utf8_widths() {
@@ -67,10 +54,10 @@ mod tests {
         let by = Text::literal("$");
         for scalar in ['😀', ',', 'é', '字', 'x', '\0'] {
             let word = Text::from(&*scalar.encode_utf8(&mut [0; 4]));
-            assert_eq!(contains(&text, scalar), contains(&text, &word));
-            assert_eq!(starts_with(&text, scalar), starts_with(&text, &word));
-            assert_eq!(ends_with(&text, scalar), ends_with(&text, &word));
-            assert_eq!(find_offset(&text, scalar), text.find(scalar));
+            assert_eq!(text.contains(scalar), text.contains(word.as_str()));
+            assert_eq!(text.starts_with(scalar), text.starts_with(word.as_str()));
+            assert_eq!(text.ends_with(scalar), text.ends_with(word.as_str()));
+            assert_eq!(find(&text, scalar), text.find(scalar).map(|n| position(&text, n)));
             assert_eq!(find(&text, scalar), find(&text, &word));
             assert_eq!(find_last(&text, scalar), find_last(&text, &word));
             let from = next(&start(&text)).unwrap();

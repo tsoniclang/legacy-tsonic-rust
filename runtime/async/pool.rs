@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 // The pool never holds a pointer to a local task. Each job owns the sender
 // of a single result, and each loop has its own wake tokens.
 use crate::{Failure, Text, turns::Loop};
@@ -40,7 +42,7 @@ fn worker() {
     }
 }
 
-fn submit(job: Job) -> Result<(), Failure> {
+pub fn submit(job: Job) -> Result<(), Failure> {
     let mut pool = POOL.lock().unwrap();
     if pool.jobs.len() >= pool.idle && pool.workers < 4 {
         match thread::Builder::new().spawn(worker) {
@@ -187,6 +189,19 @@ mod tests {
             let (sender, result) = answer::<i32>()?;
             drop(sender);
             assert_eq!(result.await.unwrap_err().place(), "answer");
+            Ok(())
+        }).unwrap();
+    }
+
+    #[test]
+    fn two_hundred_worker_answers_keep_their_own_receivers() {
+        let _group = test_workers();
+        finish(async {
+            let mut answers = Vec::new();
+            for id in 0..200 { answers.push(work(move || id)?); }
+            for (id, answer) in answers.into_iter().enumerate().rev() {
+                assert_eq!(answer.await, id);
+            }
             Ok(())
         }).unwrap();
     }

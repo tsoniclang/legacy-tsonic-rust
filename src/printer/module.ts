@@ -1,41 +1,63 @@
+import { printDriver } from "./frame.js";
+import { walker } from "./walk.js";
+import { binding, functionSpelling, typeSpelling } from "./names.js";
+import { Error } from "@platform/core";
 import { TextIndex } from "@base/text/text-index";
 import { appendRow, createList, rowAt, rowCount } from "@platform/list";
 import { scalarAt, findUnits, sliceUnits, startsAt, unitLength } from "@platform/strings";
 import { concat, decimal } from "../platform/format.js";
-import { is, type mut, type uint32 } from "@platform/core";
+import type { Fault } from "../tree/report.js";
+import { is, type borrow, type mut, type uint32 } from "@platform/core";
 import { enumeration } from "./enum.js";
-import { attributes } from "./attributes.js";
+import { attributes, exportName } from "./attributes.js";
 import { quote } from "./words.js";
-import { expression, taskResult } from "./code.js";
-import { type Boundary, SliceView, NativeAlias, LoanEnum, StaticValue, Notice, Pattern, Trait, Arrow, Enumeration, Export, Module, Start, Struct } from "../tree/item.js";
-import type { Routine } from "../tree/routine.js";
+import { expression } from "./code.js";
+import { type Item, type Boundary, SliceView, NativeAlias, LoanEnum, StaticValue, Notice, Pattern, Trait, Arrow, Enumeration, Export, Module, Start, Struct } from "../tree/item.js";
+import { Routine, walkOnly, bothEntries, localRequests, localBoth } from "../tree/routine.js";
 import type { Tree } from "../tree/tree.js";
-import { releaseImpl, sliceView, structure, trait } from "./struct.js";
-import { arrowType, printType } from "./types.js";
-import { block, parameter } from "./statement.js";
+import { sliceView, structure, trait } from "./struct.js";
+import { arrowType, parameter, printType, taskResult } from "./types.js";
+import { block } from "./statement.js";
 import { Writer } from "./writer.js";
+import { ioFactory } from "./report.js";
+
+function localProducer(row: Routine): boolean {
+    return row.effects.yields && (row.effects.entries === localRequests || row.effects.entries === localBoth);
+}
 
 function routine(out: mut<Writer>, tree: Tree, row: Routine): void {
-    // Diverging recursion is an explicit contract of a never result.
-    if (row.result.name === "core::convert::Infallible") {
+    if (row.effects.yields && !row.effects.waits && row.effects.entries === walkOnly) return walker(out, tree, row);
+    if (localProducer(row)) return producer(out, tree, row);
+    const owner = row.item.owner;
+    if (owner !== null) {
+        out.text("impl crate::");
+        out.text(owner);
+        out.text(" {");
+        out.depth += 1;
+        out.line();
+    }
+    functionSpelling(out, row.item.name);
+    if (row.effects.callsSelf) {
         out.text("#[allow(unconditional_recursion)]");
         out.line();
     }
-    const c = attributes(out, tree, row.effects.attributes, null);
-    if (row.effects.inline && !c) {
+    const symbol = attributes(out, tree, row.effects.attributes, null);
+    if (row.effects.inline) {
         out.text("#[inline]");
         out.line();
     }
-    if (c) out.text("pub extern \"C\" fn ");
-    else {
-        out.text(row.effects.waits && !row.effects.yields ? "pub async " : "pub ");
-        out.text(row.effects.contract ? "unsafe fn " : "fn ");
-    }
-    out.text(row.name);
+    out.text(owner === null ? "pub " : "pub(crate) ");
+    if (row.effects.waits && !row.effects.yields) out.text("async ");
+    out.text(row.effects.contract ? "unsafe fn " : "fn ");
+    out.text(row.item.name);
+    if (row.scoped) out.text("<'scope>");
     out.text("(");
     for (let i: uint32 = 0; i < row.inputs.count; i += 1) {
         if (i !== 0) out.text(", ");
-        parameter(out, tree, tree.parameters.at(tree.parameters.item(row.inputs, i)));
+        const input = tree.parameters.at(tree.parameters.item(row.inputs, i));
+        if (tree.receiver(input.name)) {
+            out.text(input.type.name === "&" ? "&self" : input.type.name === "&mut" ? "&mut self" : tree.mutable(input.name) ? "mut self" : "self");
+        } else parameter(out, tree, input);
     }
     out.text(") -> ");
     const task = row.effects.waits && !row.effects.yields;
@@ -44,23 +66,198 @@ function routine(out: mut<Writer>, tree: Tree, row: Routine): void {
     printType(out, tree, row.result);
     if (task) out.text(">");
     else if (row.effects.fails) out.text(", tsonic_runtime::Failure>");
-    if (row.effects.yields) {
-        out.text(" { unsafe { tsonic_runtime::sequence::");
-        out.text(row.effects.waits ? "async_sequence" : "sequence");
-        out.text("(move |items| async move ");
-        block(out, tree, row.body);
-        out.text(") } }");
-    } else {
+    if (row.effects.yields) producer(out, tree, row);
+    else {
         out.text(" ");
         block(out, tree, row.body);
+        endImplementation(out, row);
     }
+    if (symbol !== null) fixedExport(out, tree, row, symbol);
 }
 
-export function printModule(tree: Tree, root: boolean): string {
+function endImplementation(out: mut<Writer>, row: Routine): void {
+    if (row.item.owner === null) return;
+    out.depth -= 1;
+    out.line();
+    out.text("}");
+}
+
+function fixedExport(out: mut<Writer>, tree: Tree, row: Routine, symbol: string): void {
+    out.line();
+    out.text("mod ts0_export_");
+    out.text(row.item.worker);
+    out.text(" {");
+    out.depth += 1;
+    out.line();
+    exportName(out, symbol);
+    out.text("pub extern \"C\" fn entry(");
+    for (let i: uint32 = 0; i < row.inputs.count; i += 1) {
+        if (i !== 0) out.text(", ");
+        out.text("a");
+        out.text(decimal(i));
+        out.text(": ");
+        printType(out, tree, tree.parameters.at(tree.parameters.item(row.inputs, i)).type);
+    }
+    out.text(") -> ");
+    printType(out, tree, row.result);
+    const owner = row.item.owner;
+    if (owner === null) out.text(" { super::");
+    else {
+        out.text(" { crate::");
+        out.text(owner);
+        out.text("::");
+    }
+    out.text(row.item.name);
+    if (row.scoped) out.text("<'scope>");
+    out.text("(");
+    for (let i: uint32 = 0; i < row.inputs.count; i += 1) {
+        if (i !== 0) out.text(", ");
+        out.text("a");
+        out.text(decimal(i));
+    }
+    out.text(") }");
+    out.depth -= 1;
+    out.line();
+    out.text("}");
+}
+
+// Both storage forms enter the very same future. Only the adapter
+// returning an independent sequence needs a type-erased allocation.
+function producer(out: mut<Writer>, tree: Tree, row: Routine): void {
+    const mixed = !row.effects.waits && (row.effects.entries === bothEntries || row.effects.entries === localBoth);
+    if (!localProducer(row)) {
+        out.text(" { ");
+        if (mixed) {
+            out.text("tsonic_runtime::sequence::prepare(");
+            argumentsOf(out, tree, row);
+            out.text(", |");
+            argumentsOf(out, tree, row);
+            out.text("| ");
+        }
+        if (row.effects.contract) {
+            out.text("unsafe { tsonic_runtime::sequence::");
+        } else out.text("tsonic_runtime::sequence::");
+        out.text(row.effects.waits ? "async_sequence" : "sequence");
+        out.text("(move |items| produce_");
+        out.text(row.item.worker);
+        out.text("(items");
+        for (let i: uint32 = 0; i < row.inputs.count; i += 1) {
+            out.text(", ");
+            out.text(binding(tree, tree.parameters.at(tree.parameters.item(row.inputs, i)).name));
+        }
+        out.text(row.effects.contract ? ")) }" : "))");
+        out.text(mixed ? ") }" : " }");
+        endImplementation(out, row);
+    }
+    const item = row.result.inner;
+    if (item === null) throw new Error("Missing producer item type");
+    out.line();
+    out.text(row.effects.contract ? "pub(crate) async unsafe fn produce_" : "pub(crate) async fn produce_");
+    out.text(row.item.worker);
+    out.text("(items: tsonic_runtime::sequence::Items<'_, ");
+    printType(out, tree, tree.types.at(item));
+    out.text(">");
+    for (let i: uint32 = 0; i < row.inputs.count; i += 1) {
+        out.text(", ");
+        parameter(out, tree, tree.parameters.at(tree.parameters.item(row.inputs, i)));
+    }
+    out.text(") -> tsonic_runtime::task::Delivery<()> ");
+    block(out, tree, row.body);
+    if (mixed) walker(out, tree, row);
+}
+
+function argumentsOf(out: mut<Writer>, tree: Tree, row: Routine): void {
+    out.text("Walk_");
+    out.text(row.item.worker);
+    out.text("(");
+    for (let i: uint32 = 0; i < row.inputs.count; i += 1) {
+        out.text(binding(tree, tree.parameters.at(tree.parameters.item(row.inputs, i)).name));
+        out.text(", ");
+    }
+    out.text(")");
+}
+
+function provided(out: mut<Writer>, tree: Tree, item: Item): boolean {
+    const fault: borrow<Fault | null> = tree.fault;
+    if (fault === null || !is<Struct | Enumeration>(item)) return false;
+    const name = is<Struct>(item) ? item.name : item.name;
+    if (!fault.supplies(name)) return false;
+    out.text("#[allow(unused_imports)] pub use tsonic_runtime::fault::");
+    out.text(name);
+    out.text(";\n");
+    return true;
+}
+
+function driverMain(out: mut<Writer>, item: Start): void {
+    out.text("fn main() -> std::process::ExitCode {\n    tsonic_driver::application(");
+    if (item.mode !== "future") out.text("async { ");
+    if (item.mode === "task" && item.fails) out.text("match ");
+    else if (item.mode !== "task" && item.mode !== "future" && item.fails) out.text("tsonic_runtime::task::Delivery::from(");
+    out.text(item.module);
+    out.text("::");
+    out.text(item.name);
+    out.text("()");
+    if (item.mode === "task") {
+        if (item.fails) out.text(" { Ok(task) => task.wait().await, Err(error) => tsonic_runtime::task::Delivery::Failed(error) }");
+        else out.text(".wait().await");
+    } else if (item.mode !== "future") {
+        out.text(item.fails ? ")" : "; tsonic_runtime::task::Delivery::Delivered(())");
+    }
+    if (item.mode !== "future") out.text(" }");
+    out.text(")\n}");
+}
+
+function start(out: mut<Writer>, item: Start): void {
+    if (out.driver) return driverMain(out, item);
+    out.text("fn main() -> std::process::ExitCode {");
+    out.depth += 1;
+    out.line();
+    if (item.mode === "future") out.text("tsonic_runtime::start::run_task(");
+    else if (item.mode === "task") {
+        out.text("tsonic_runtime::start::run_task(async { ");
+        if (item.fails) out.text("match ");
+    }
+    else out.text(item.mode === "loop" ? "tsonic_runtime::start::run(|| { " : "tsonic_runtime::start::plain(|| { ");
+    out.text(item.module);
+    out.text("::");
+    out.text(item.name);
+    if (item.mode === "future") out.text("())");
+    else if (item.mode === "task") {
+        if (item.fails) out.text("() { Ok(task) => task.wait().await, Err(error) => tsonic_runtime::task::Delivery::Failed(error) }");
+        else out.text("().wait().await");
+        out.text(" })");
+    }
+    else out.text(item.fails ? "() })" : "(); Ok(()) })");
+    out.depth -= 1;
+    out.line();
+    out.text("}");
+}
+
+function endpoints(out: mut<Writer>, tree: Tree): void {
+    out.text("#[derive(Clone)] pub enum IoPayload { ");
+    if (tree.usage.file) out.text(tree.usage.readsFile ? "File(std::sync::Arc<std::fs::File>), " : "File { _file: std::sync::Arc<std::fs::File> }, ");
+    if (tree.usage.standard) out.text("Standard(i32), ");
+    out.text("}");
+    out.line();
+    out.text("#[derive(Clone)] pub struct IoEndpoint(pub(crate) std::sync::Arc<std::sync::Mutex<Option<IoPayload>>>);");
+    out.line();
+    out.text("impl PartialEq for IoEndpoint { fn eq(&self, other: &Self) -> bool { std::sync::Arc::ptr_eq(&self.0, &other.0) } }");
+    out.line();
+}
+
+export function printModule(tree: Tree, publicTypes: Tree | null): string {
     let out = new Writer();
-    if (root) prelude(out, tree);
+    if (publicTypes !== null) {
+        out.report = publicTypes.fault !== null;
+        prelude(out, tree, publicTypes);
+    }
+    if (tree.endpoints) endpoints(out, tree);
+    out.driver = tree.application;
+    const driver = tree.driver;
+    if (driver !== null) printDriver(out, driver, tree.usage);
     for (let i: uint32 = 0; i < tree.items.count(); i += 1) {
         const item = tree.items.row(i);
+        if (provided(out, tree, item)) continue;
         if (is<StaticValue>(item)) storage(out, tree, item);
         else if (is<Notice>(item)) {
             out.text("// deprecated ");
@@ -83,48 +280,56 @@ export function printModule(tree: Tree, root: boolean): string {
         else if (is<Struct>(item)) structure(out, tree, item);
         else if (is<Module>(item)) {
             childModule(out, item);
-        } else if (is<Start>(item)) {
-            out.text("fn main() -> std::process::ExitCode {");
-            out.depth += 1;
-            out.line();
-            if (item.mode === "future") out.text("tsonic_runtime::start::run_task(");
-            else if (item.mode === "task") {
-                out.text("tsonic_runtime::start::run_task(async { ");
-                if (item.fails) out.text("match ");
-            }
-            else out.text(item.mode === "loop" ? "tsonic_runtime::start::run(|| { " : "tsonic_runtime::start::plain(|| { ");
-            out.text(item.module);
-            out.text("::");
-            out.text(item.name);
-            if (item.mode === "future") out.text("())");
-            else if (item.mode === "task") {
-                if (item.fails) out.text("() { Ok(task) => task.wait().await, Err(error) => tsonic_runtime::task::Delivery::Failed(error) }");
-                else out.text("().wait().await");
-                out.text(" })");
-            }
-            else out.text(item.fails ? "() })" : "(); Ok(()) })");
-            out.depth -= 1;
-            out.line();
-            out.text("}");
-        } else if (is<Export>(item)) continue;
+        } else if (is<Start>(item)) start(out, item);
+        else if (is<Export>(item)) continue;
+        else if (item.effects.acknowledged) boundary(out, tree, item, publicTypes !== null);
         else routine(out, tree, item);
         out.line();
     }
-    if (root) scope(out, tree, "");
+    if (publicTypes !== null) {
+        scope(out, tree, "");
+        const fault: borrow<Fault | null> = publicTypes.fault;
+        if (fault !== null) out.text(ioFactory(fault));
+    }
     return out.finish();
 }
 
+// Only the crate root has native adapters. Keep those private, while
+// preserving the original visibility of a routine containing an index.
+function boundary(out: mut<Writer>, tree: Tree, row: Routine, native: boolean): void {
+    out.text(native ? "mod ts0_native_" : "mod ts0_index_");
+    out.text(row.item.worker);
+    out.text(" {");
+    out.depth += 1;
+    out.line();
+    if (native) {
+        // A link can name a root provider or an absolute path.
+        out.text("#[allow(unused_imports)] use super::*;");
+        out.line();
+    }
+    routine(out, tree, row);
+    out.depth -= 1;
+    out.line();
+    out.text("}");
+    if (row.item.owner !== null && !row.effects.yields) return;
+    out.line();
+    out.text(native ? "use ts0_native_" : "pub use ts0_index_");
+    out.text(row.item.worker);
+    out.text("::*;");
+}
+
 function nativeAlias(out: mut<Writer>, tree: Tree, item: NativeAlias): void {
-    out.text("pub type ");
+    typeSpelling(out, item.name);
+    out.text("#[allow(dead_code)] pub type ");
     out.text(item.name);
-    out.text(" = ");
+    out.text(item.scoped ? "<'scope, 'env> = " : " = ");
     out.text(item.path);
+    if (item.scoped) out.text("<'scope, 'env>");
     for (let i: uint32 = 0; i < item.args.count; i += 1) {
         out.text(i === 0 ? "<" : ", ");
         printType(out, tree, tree.types.at(tree.types.item(item.args, i)));
     }
     out.text(item.args.count === 0 ? ";" : ">;");
-    releaseImpl(out, tree, item.name, item.release, true);
 }
 
 function exported(out: mut<Writer>, tree: Tree, item: Export, name: string): void {
@@ -142,6 +347,7 @@ function exported(out: mut<Writer>, tree: Tree, item: Export, name: string): voi
     const gate = row.gate;
     const site = gate.site;
     const fails = site !== null || row.fails;
+    functionSpelling(out, name);
     out.text("pub fn ");
     out.text(name);
     out.text(gate.mode !== "value" ? "<'a>(" : "(");
@@ -204,12 +410,13 @@ function invokeEntry(out: mut<Writer>, tree: Tree, item: Export): void {
         if (i !== 0) out.text(", ");
         const type = tree.types.at(tree.types.item(item.inputs, i));
         const inner = type.inner;
-        if ((type.name === "&" || type.name === "&'a") && inner !== null && tree.types.at(inner).name === "borrowed-local") {
+        const change = type.name === "&mut" || type.name === "&'a mut";
+        if ((change || type.name === "&" || type.name === "&'a") && inner !== null && tree.types.at(inner).name === "borrowed-local") {
             out.text("unsafe { a");
             out.text(decimal(i));
-            out.text(".project()");
+            out.text(change ? ".project_mut()" : ".project()");
             const itemType = tree.types.at(inner).inner;
-            if (itemType !== null && tree.types.at(itemType).name === "tsonic_runtime::Owned") out.text(".get()");
+            if (itemType !== null && tree.types.at(itemType).name === "tsonic_runtime::Owned") out.text(change ? ".get_mut()" : ".get()");
             out.text(" }");
             continue;
         }
@@ -238,12 +445,15 @@ function storage(out: mut<Writer>, tree: Tree, row: StaticValue): void {
     if (row.fixed) out.text(">");
     out.text(row.lazy ? "> = std::sync::LazyLock::new(|| " : " = ");
     if (row.fixed) out.text("unsafe { tsonic_runtime::Fixed::new(");
+    out.access = row.fixed;
     expression(out, tree, row.value);
+    out.access = false;
     if (row.fixed) out.text(") }");
     out.text(row.lazy ? ");" : ";");
 }
 
 function childModule(out: mut<Writer>, item: Module): void {
+    functionSpelling(out, item.name);
     // Deprecation is for users of the public API. Internal helpers
     // must be able to construct and use the deprecated item.
     out.text("#[allow(deprecated)]");
@@ -282,6 +492,7 @@ function scope(out: mut<Writer>, tree: Tree, prefix: string): void {
                 const row = tree.publicNames.row(index);
                 const representation = row.representation;
                 if (representation !== null) {
+                    typeSpelling(out, name);
                     out.text("pub type ");
                     out.text(name);
                     out.text(" = ");
@@ -299,6 +510,7 @@ function scope(out: mut<Writer>, tree: Tree, prefix: string): void {
     }
     for (let i: uint32 = 0; i < rowCount(children); i += 1) {
         const child = rowAt(children, i);
+        functionSpelling(out, child);
         out.text("pub mod ");
         out.text(child);
         out.text(" {");
@@ -320,10 +532,29 @@ function nonAscii(name: string): boolean {
     return false;
 }
 
-function unicodeExports(tree: Tree): boolean {
+export function unicodeModule(tree: Tree): boolean {
+    for (let i: uint32 = 0; i < tree.fields.count(); i += 1) {
+        if (nonAscii(tree.fields.row(i))) return true;
+    }
+    for (let i: uint32 = 0; i < tree.bindings.count(); i += 1) {
+        const name = tree.bindings.row(i).local;
+        if (name !== null && nonAscii(name.word)) return true;
+    }
+    for (let i: uint32 = 0; i < tree.items.count(); i += 1) {
+        const item = tree.items.row(i);
+        if (is<Routine>(item) && nonAscii(item.item.name)) return true;
+        if (is<Struct>(item) && nonAscii(item.name)) return true;
+        if (is<NativeAlias>(item) && nonAscii(item.name)) return true;
+    }
+    return false;
+}
+
+function unicodeExports(tree: Tree, types: Tree): boolean {
+    if (tree.unicodeModule || unicodeModule(types)) return true;
     for (let i: uint32 = 0; i < tree.items.count(); i += 1) {
         const item = tree.items.row(i);
         if (is<Export>(item) && nonAscii(item.alias)) return true;
+        if (is<Module>(item) && nonAscii(item.name)) return true;
     }
     for (let i: uint32 = 0; i < tree.publicNames.count(); i += 1) {
         if (nonAscii(tree.publicNames.row(i).name)) return true;
@@ -331,19 +562,13 @@ function unicodeExports(tree: Tree): boolean {
     return false;
 }
 
-function prelude(out: mut<Writer>, tree: Tree): void {
+function prelude(out: mut<Writer>, tree: Tree, types: Tree): void {
     // rustc ignores this lint on individual items. Keep authored names
     // from scripts outside the Unicode general security profile.
-    if (unicodeExports(tree)) {
+    if (unicodeExports(tree, types)) {
         out.text("#![allow(uncommon_codepoints)]");
         out.line();
     }
-    out.text("#![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]");
-    out.line();
-    out.text("#![allow(unused_mut, unused_variables, unused_assignments, unused_labels, unused_unsafe, unused_parens)]");
-    out.line();
     out.text("#![deny(unsafe_op_in_unsafe_fn)]");
-    out.line();
-    out.text("#![allow(dead_code, unreachable_code, unused_must_use)]");
     out.line();
 }

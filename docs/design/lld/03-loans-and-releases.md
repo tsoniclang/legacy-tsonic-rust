@@ -1,5 +1,7 @@
 # 3. Loans and releases
 
+[Part 1](01-output.md#selection-rules) governs selection. [Part 8](08-tests.md#safety-boundary) defines the safety boundary.
+
 Which form a loan has in Rust, which rules this backend keeps for it, and how the plan of releases in `Program` is written. Who may lend, and when something is released, is decided by the shared compiler.
 
 ## 1. Files
@@ -9,178 +11,73 @@ Which form a loan has in Rust, which rules this backend keeps for it, and how th
 | `layout/loan` | native representation of the delivered loan, support and access | deciding legality |
 | `emit/slots/space` | Rust drop guards and retained releases | the order of releases, which is in `Program` |
 | `emit/operations/transfer` | `Move`, `Copy`, `Borrow`, `Write` | |
-| `emit/values/place` | a place as an expression: field, element, arm, referent, payload; its address | |
+| `emit/values/place` | field, element, common field, arm and referent expressions | projecting through a method twice |
 | part 0 control and part 24 projection | starts, flags, work, ends and destinations | native layout |
 | `emit/frame/source` | ordered uses, last uses, saved indices and supports | deriving lifetime from spelling |
-| `emit/releases/ending` | outcome branches and labels | selecting a language destination |
-| `emit/releases/release` | work at each action | inferring omitted hooks |
+| `emit/releases/ending` | ordered actions, outcome branches and labels | selecting a language destination |
+| `emit/releases/release` | action work including the selected element end | inferring omitted ends |
 | `emit/releases/flags` | native representation of ordered changes | adding language changes |
-| `emit/releases/step` | bounded stack for deep structures | following a borrowed edge |
-| `runtime/storage/place`, `runtime/storage/space` | addresses that Rust has no expression for, and taking from and filling a place that Rust does not follow | |
+| `emit/releases/step` | direct and iterative release of ordered parts | following a borrowed edge |
+| `runtime/storage/place`, `runtime/storage/space` | safe projections and conditional duties in a place that Rust does not follow | |
 
 ## 2. The forms of a loan
 
-| Form | Rust | Reads | Changes |
-| --- | --- | --- | --- |
-| value | the type itself | the value | no |
-| reference | an input `x: &T` | `*x` | no |
-| reference for change | an input `x: &mut T` | `*x` | yes |
-| pointer | `*const T` | `*p` | no |
-| pointer for change | `*mut T` | `*p` | yes |
-| slice | `&[T]` or `&mut [T]` with proven lifetime, otherwise saved range or erased slice | elements | as authorized |
-| optional loan | Option of the chosen representation | active payload | as authorized |
-
-Use the least demanding native form that satisfies every use. Read the actual backing and required parents, including cleanup. A field can be a reference where its lifetime is expressed by a parameter of its Rust type. `class View { … }` with a single read from outside can use `struct View<'a>{ from:&'a Image }`. A dynamic choice of origins may require a shorter common lifetime, saved paths or private erasure. A single long-lived reference is wrong if it grants or freezes too much access.
-
-Use Miri under both available borrow models on representative raw operations. It supplies evidence for exercised paths. The proof must also apply on other paths. Inside unsafe functions require explicit unsafe blocks. Never wrap the entire translated body.
+A slot that only denotes a fixed place needs no native binding. Use the place itself. Use `&T` for a shared observation, `&mut T` for an exclusive one, a by-value immutable scalar when the observation is complete, and a saved selector tied to the supporting owner for a delayed projection. A path hold grants stability only.
 
 ## 3. Which form a loan gets
 
-Use part 0 Slots and places and Verified bodies. InputSlot and CaptureSlot name arguments and environment fields. Give localSlot and constantSlot Rust bindings, temporarySlot a single-use local, loopSlot storage across rounds and resultSlot storage across finalizers. Use Own for a Rust move, Read for a shared borrow and Change for an exclusive access at its allowed use. Preserve accessibility of the same backing when the ABI needs erasure.
+Read the ordered uses of each operation and action, its supporting rights and their end. Respect the original and placement grants independently. An immediate fixed field update reads its old value before the right side. A synchronous argument ending at the call borrows only that field. Do not borrow the owner beside an outstanding sibling. Use the exact recorded place, including any saved receiver, checked subscript and selected arm.
 
-| Type | Loan for reading | Loan for change |
-| --- | --- | --- |
-| number, `boolean`, `Index<N>`, a union of only these and `null` | the value | pointer |
-| other union | loan of a union ([section 4](#4-loans-that-can-be-missing)) | pointer to the whole union |
-| `Slice<T>` | view | view |
-| function | pointer to the handle ([part 4](04-functions.md#6-function-values)) | pointer to the variable |
-| interface | trait reference or mixed read per part 4 | pointer to the box slot |
-| a loan, such as the content of a variable of the type `borrow<T>` or `mut<T>` | the same loan, for reading | pointer to the variable |
-| everything else | pointer | pointer |
+Omit an address binding only when it denotes a fixed Rust place at every use. Start at an existing owned binding or the referent of an unchanged input. Follow plain fields. Do not replay a conversion, subscript, check, arm selection or projection through a changing holder. Check the actual representation of the closed instance. A manual slot, a capture and unfinished construction require their own projection.
 
-| Where the loan is | A pointer of this table is there |
-| --- | --- |
-| ordinary input | `&T` or `&mut T` for the promised interval, including any valid result reborrow |
-| suspended body | keep a proved external origin, or own the backing and save its projection before suspension |
-| fixed single-use place | use the place at the approved operation, preserving any saved effects |
-| slot, field, capture, result or collection | use a typed reference if the checked uses admit Rust's access interval, otherwise a stable owner and path, then an erased address only if needed |
-| input of a library | what the library declares ([part 6](06-libraries.md#5-forms)) |
+* For a loan awaiting an update, use `Fillers.waits`. Check ordered uses including actions. After filling the temporary only accesses to its referent through one TargetStep may share that place. Keep the read and write separate across a failing or suspending right side. For text keep the checked prefix, extension and swap at Replace only under `canGive`. Follow Install even after a failed old end where required.
+* A final ElementStep on this stable base may use the already saved index across an update. Require the matching checked Bound, a single filled temporary position or unchanged input, and no acknowledgement. Keep the original position binding and check. Use that same binding for the old read and for the later store without retaining an exclusive Rust reference during the right side. Never substitute the computation of the subscript. For an immediately delivered local loan to this element, take the reference at the checked Borrow and keep it through delivery. This rule does not combine separate fixed-element loans.
+* At an argument use the permitted suffix in [part 4](04-functions.md#4-order-of-reading). A shared `original` answer may give one implicit Copy followed by one forwarding Borrow, with no intervening physical end. Require the placement at each nested use. Omit the two address bindings together for a synchronous call with no retention of this right. Use the requested reference to the exact field. Preserve explicit copies and conversions. Preserve the saved operand whenever its evaluation or lifetime cannot move.
 
-Load a scalar by value only for an equivalent read. A result or provider needing the backing keeps its reference.
+* For a synchronous local loan with one source use `Fillers.lent`. Keep the temporary and the local as references of their own access modes. Select the exact plain field path from an ordinary owner or the referent of an unchanged reference input. The selected field can be the whole place. A mutable reservation becomes a reference here only on direct delivery to the local. Do not advance the activation of a delayed argument. Keep the whole owner available for access after the last use of the loan. Two sibling loans name their fields independently.
+* A further immediate update through such a local uses its referent directly under the same ordered-use rule as an input. Keep the parent loan in place. A manual slot, captured storage, suspended call or input that supports a returned loan uses its own storage and lifetime rule.
 
-**A slot that names a place.** Keep the place of an immediate operation. A temporary that only names that place during the operation has no address variable. Evaluate the base, indices, arguments and right side once in the order and failure regions of Program. A field update on a local writes the field itself. For a call that takes a reference during the call only, pass a reference to the selected place with the requested access. Never reborrow the whole owner to access a field beside a live sibling.
+    let old = p.x;
+    let next = rhs()?;
+    p.x = old.wrapping_add(next);
+    same(&p.x, &p.y);
 
-A checked simultaneous use supplies the access for each operand. Keep the two values actually produced at the branch. For `if(c){p=a; q=b}else{p=b; q=a} edit(p,q)` with mutable loans from disjoint inputs, Rust can use the following form when there are no intervening effects.
+A later input can write or fail. A local can have been overwritten before the call. Delay an observation only when granted. A retained input keeps a real supporting reference through the result, closure, cleanup or frame. A native temporary must not end sooner. Use `split_at_mut` on the checked cut or `get_disjoint_mut` for separately proved element positions, in the original argument order. A simultaneous swap needs only `swap`.
 
-    let (p, q) = if c { (&mut a, &mut b) } else { (&mut b, &mut a) };
-    edit(p, q);
-
-The checker alone compares dependent observations. Both p and q can have either backing. The two sets cannot prove an overlap or authorize access. A branch assigning both to a for simultaneous mutation is refused before emission. When a tuple cannot express the required interval, carry the actual projection of each argument. Do not form references to every possible backing.
-
-For each operation or action use `uses` in order. Read and Change access the indicated projection. Take consumes, Put initializes, Lend establishes the supplied right and End belongs to its action. Keep Place and Slot recipients in their holders. Transfer Callee and Thread recipients at their named uses. None has no receiver. For each support follow at, backing and through. Keep a required parent even if a wrapper dies. Retain every evaluated index and honor inclusive until and last limits, including actions. Pin backing when stableAddress or a Rust address requires it. Otherwise reproject if cheaper.
-
-Use FieldStep to index the actual layout and SharedStep to match the active member's field. ElementStep and EntryStep retain their position and backing. ArmStep matches the payload. TargetStep follows a loan. PayloadStep reaches through Shared or a guard. Pin freezes just the selected identity. Unpin does not reevaluate the destination.
-
-For `f(xs[i],xs[j])` the source rights are already checked. Evaluate i, j and checks at their original points. If both are mutable, come from the same slice and are proved unequal, use the earlier index in the left half of a split. Preserve argument order.
-
-    if i < j {
-        let (l,r) = xs.split_at_mut(j);
-        f(&mut l[i], &mut r[0])
-    } else {
-        let (l,r) = xs.split_at_mut(i);
-        f(&mut r[0], &mut l[j])
-    }
-
-When the split would change earlier preparation or the projections are hidden by erasure, retain the exact backing and saved indices. Form narrow references only for the required interval. Two slot numbers do not prove two allocations. A shared loan never grants a mutable reborrow. Avoid reconstructing a whole owner behind live projections. A local loan `let p:mut<int32>=a; p=5` can simply write `let p=&mut *a; *p=5;`.
-
-A private erased address is necessary only if no equivalent safe native reference or saved projection exists at that boundary. The table gives the obligation per expression. Failure to establish one is a target defect unless a documented native boundary precondition is unsatisfied.
-
-| Unsafe expression | Required proof |
-|---|---|
-| Kept loan or captured place | The selected path is live with the access of the original loan. Sibling access does not retag the owner. |
-| Pointer projection or element | The selected arm, extent, alignment and initialization are known at the access. An acknowledged projection has the source caller’s range obligation. |
-| Partial storage and release | The verified plan selects exactly the initialized part for one move, replacement or destruction. |
-| Internal call or dispatch | The selected signature supplies the input origins and access. An erased entry has its matching live environment. |
-| Native call or intrinsic | The binding supplies the ABI, layout and preconditions. Only a proved impossible arm may be unreachable. |
-
-**At a call** make a reference from a raw address only at the approved use. Pass the result along its actual origins. If an erased input can escape via the result, reborrow from the original backing or the returned pointer under that contract. Never extend a temporary reference or assume the call ends the result's right.
-
-**A loan of a loan.** A place that holds a pointer is read through it, so a loan of `p` for the place that it refers to is the same pointer. Only a loan for change of the variable itself, such as `mut<borrow<T>>` inside of an environment, is a pointer to a pointer.
-
-At the public Rust boundary, a read scalar named as a direct origin
-of an aggregate result takes `&'a T`. Copy its value once into the internal
-call. Keep the result tied to that lifetime even though the scalar field
-has a value representation.
+For a direct call whose granted reference operands are distinct mutable elements of one fixed array, group the checked constant ElementSteps on the same stable Rust place. The verifier already granted their exclusive use together. Do not derive disjointness for a saved subscript, a computed base, a raw address, a dynamic bound or a different storage root. Introduce uninitialized argument bindings in a block around the call. Initialize the group with one get_disjoint_mut at the first reference argument, in argument order. Pass its elements at their original positions. A failed lookup contradicts the verified constant positions. Keep every other operand, error and release at its existing position. A direct read through a reference has no grouping as a complete expression. Keep parentheses where a field or other postfix operation needs the dereferenced place.
 
 ## 4. Loans that can be missing
 
-Prefer `Option<&'a V>` for a tied read. The private erased form can use Option of NonNull with a non-null, aligned pointer to a live value. NonNull conveys no permission to change V. Convert a native reference with NonNull::from. A list loan uses the slice, without reinterpreting the Vec header. The following table describes erased options.
-When borrowing an owned enum, match its address and take the payload
-address once. For recursive arms use the payload of the storage block.
-When copying the loan, copy its tag and pointer. A copy of the value
-through it instead clones the payload and rebuilds any owning block.
-
-A loan for reading that can be missing is a loan of a union with `null`. **The loan for reading of a union is the union of the loans of its arms.** It does not refer to the stored union:
-
-| Union | Loan for reading |
-| --- | --- |
-| `int32 \| null` | `Option<i32>`, the value |
-| `V \| null` | `Option<NonNull<V>>`, one pointer, null for absence |
-| `Shape \| null` or a nullable function | optional trait pointer, mixed read enum per part 4, or pointer to the function handle |
-| `A \| B`, `A \| int32` | `Union_1_Loan`, an enum with the loan of each arm |
-| `A \| B \| null` | `Option<Union_1_Loan>` |
-
-    function find(m: Map<string, Row>, k: string): borrow<Row | null, m> { return m.get(k); }
-
-    // The lowered lookup returns Option<NonNull<Row>>.
-
-- Wrap a present loan with `Some(v)`. A proved absence is `None`. A niche can remove any native instruction for wrapping, but it does not remove the conversion or its access requirement.
-- **It is made** from a stored union by a `match` for reading: `Union_1::lent(p)` gives the enum of the loans, and `optional(p)` the pointer to what is inside of an `Option`, or null. The arm cannot change while the loan lives. A loan of `V | null` made from a loan for change of the whole place is made in the same way.
-- **`Widen` of a loan** to a union with more arms is a `match` that gives the same loan as another arm. So the address of the object stays: two loans of one object are equal, and `x.n.store(5)` on an `Atomic` behind `x: A | B` changes the object itself.
-- **A test** asks for the arm of the loan, or `is_none()`.
-- As an input, a pointer that can be null and a `Union_1_Loan` have the same form as everywhere else, not a reference.
-- A record, an array or a slice with a union inside is lent as a whole and never widened. The loan of the union is made when the field or the element is lent.
-
-`mut<V | null>` allows a store of null. Use `&mut Option<V>` where possible, or a protected address of the whole writable option under section 3. A pointer to its current payload would lose the replacement right.
-
-**A walk along a chain** shows both:
-
-    let p: mut<Node | null> = head;
-    while (p !== null) { p.value += 1; p = p.next; }
+Use `Option<&'a T>` for a nullable read, `&mut Option<T>` to change the whole optional place and `Option<&'a mut T>` for an optional change right to its payload. Test before projecting. Widen a borrowed union by matching its active arm and constructing the corresponding alternative with the original reference. Copying a reference does not clone its owner. A mutable loan is reborrowed under the parent interval.
 
     let mut p = head;
     while let Some(node) = p.as_mut() {
         node.value = node.value.wrapping_add(1);
         p = &mut node.next;
     }
-
-This example uses ordinary Box nodes with a single native mutable chain. For an erased payload project at its own allocation and under its original access.
-
 ## 5. Rules for loans
 
-The shared compiler has proved that the loans of a program are right. Rust checks nothing about raw pointers, and it trusts every reference. So the output keeps to the proof by these rules. Each has one owner in the code. No pass reads the finished statements again: it would have to repeat the decisions of the owners from their results.
+Shared supplies the rights. Rust independently checks that the chosen storage and borrows express them.
 
-| | Rule | Owner | Shown by |
-| --- | --- | --- | --- |
-| G1 | Only a checked lending operation grants a loan. Use the original base for raw projections and match only to locate an arm. | `emit/values/place` forms addresses, including Step fields. `emit/types/environment` and `emit/types/interface` handle erased payload casts. `printer/code` prints selected access via `place::project`. | structure |
-| G2 | Form safe references for inputs and bindings only within the proved lifetime and alias interval. | layout/loan and adapters | returned field tied to its source |
-| G3 | Preserve ordered effects and the last required backing use. | emit/frame | a computed index before a failing call |
-| G4 | One activation cannot authorize a later one. | emit/operations/argument | two calls returning different origins |
-| G5 | Simultaneously live Rust references must honor aliasing through all projections. | emit/values/place | reversed disjoint indices and split halves |
-| G6 | Backing survives each selected continuation, including close. | emit/slots/space | a saved owner and index |
-| G7 | A saved address keeps allocation, provenance and access across every permitted move. | layout/loan | a transferred external view |
-| G8 | An empty place is initialized without reading or dropping its previous bits. | emit/operations/transfer | install after a failed end |
+| Rule | Obligation | Owner |
+|---|---|---|
+| G1 | Only a granted place may be borrowed. Numeric casts never grant access. | emit/values/place and printer/access |
+| G2 | A loan retains its contributing inputs and active parent rights. | layout/loan |
+| G3 | A descendant access does not extend to its siblings. | emit/values/place |
+| G4 | A reference lasts through its last use, including cleanup and any pending frame. | emit/routine and emit/control/suspend |
+| G5 | Match tags and check the selected range before accessing a payload. | emit/values/arm and emit/operations/list |
+| G6 | A stored reference and a transferred owner have distinct duties. | emit/releases/ending |
+| G7 | Moving a handle cannot invalidate a live selected place. | layout/loan and emit/frame/source |
 
-The shared proofs cover source legality. A Rust writer still proves validity of its chosen layout, lifetime, alias scope, allocation and caller obligations. A native claim reports the operation, backing, interval and representation. Use it to check the boundary. No local replay of verifier internals.
+Taking a raw address of a load can cancel the outer dereference only.
+In printer/access.ts retain the access of the expression computing
+the pointer, including a method receiver reached through a payload.
+For a library subscript use the loan from the selected call. The subsequent TargetStep dereferences that result. Keep the grant through any following field, pointer conversion and last access. Never promote the receiver to an independent grant for a second call.
 
-The bounds of these guarantees matter. Neither compiler can validate the `unsafe` parts of a native file or of the runtime. The runtime has tests of its own in Miri. A native file has the contract of its declaration.
-
-An ElementStep can have no Bound link, including a current Advance position. For a link use the original check and saved operands from part 2.
-
-Keep the backing allocation stable through the last projected loan.
-Use the element base address for disjoint list elements. Subslice and split operations derive the regions from the raw base and lengths. For map entries, project the selected occupied slot without borrowing neighbouring slots. Project the active
-enum payload through its address without borrowing the whole enum again.
-For an inline arm or common field, `place::project` uses `with_addr` on
-the base pointer. Debug builds check that the full part lies within the
-owner, allowing a zero-sized field at the end. Only a writable base gives
-a writable result. A recursive arm uses the raw address stored in its
-block instead, without forming a reference to the allocated value.
-A temporary that supplies an address needs storage enclosing every use.
-Moving a handle cannot move the storage that the address denotes.
-
+A native declaration has to enforce all external caller duties. No representation can manufacture a lifetime or authorize a conflicting reborrow.
 ## 6. Moves, stores and exchange
 
-A direct move can be `let y=x` or `let y=x.field` when Rust tracks the remaining owner. An independently guarded field can use `x.field.take()`. For an address, move without reading any other field. Clear the exact occupied duty as specified. A raw read leaves uninitialized storage until the checked install. Never hand such storage to automatic destruction.
+Use direct moves of whole values and fields when Rust tracks the remaining parts. An independently guarded end can take an Option at the checked action. Always clear precisely the consumed duty.
 
 For `x=fresh()` freeze the evaluated destination and incoming value in checked order. Failure of fresh leaves the old value. At Replace read replaced. FirstStore only installs. Occupied runs the indicated ends. Conditional samples the old flag. Install consumes the saved value once, including on a failed old end. Only then can a handler observe x. Do not store again on the completed edge.
 
@@ -203,11 +100,35 @@ Here the handler ignores the error and observe itself has no error. Dropping the
 
 ## 7. Releases
 
+In src/emit/routine.ts give project the same complete Selection used
+for the routine signature, the body identity and the retained Rust
+storage. A list of bodies alone lacks the selected environment and
+end facts. For example, if all suppliers of a stored handler have no
+captures, clearing the last saved array of handlers can have a total
+end. Keep any remaining physical destruction and flag changes. Only
+emit an error route for an action that the projection says can fail.
+Do not infer this from the signature. An end can still fail within a
+local catch in a total function.
+
+Check a saved collection of shared handlers in test/output/endings.test.mjs.
+A closed set of empty suppliers permits a total enclosing function.
+With an environment owing a failing end, keep the failure path and the
+fallible signature. Also build and run the installed js:abort example.
+
 Use `cleanup(type)` from part 0. NoEnd has no release action. Native claims such as Text handles still drop once. Storage has plain=true. Free the allocation without language cleanup. Cleanup has plain=false. Invoke its optional hook with `&mut self` and render parts in the given order. FieldPart projects a field, ArmPart matches the actual arm, ElementsPart walks the owned storage backwards, PayloadPart enters the held value. Dispatch erased cleanups through their owner. Never reverse an already ordered plan.
 
 At RunEnd, Always takes unconditionally. ByFlag samples its named bit. IfReady takes the Yield item directly from `Frame.ready` as in part 5. Use the slot or place `end` proof for a function's release only. None retains the full effect. Some with no closure has no environment. Some with a closure uses that nonthrowing environment end. For a hook consult its verified body effect, including release failure.
 
 Use FunctionEnd only for its occupant. Use the action guard and LiveParts for occupancy, Frame.live for suspension and replaced(start) at a write. Close the producer once. Its own state selects the unopened inputs or the closed route.
+For R11 ask `Verified.end(place)` before requesting native storage
+in `emit/slots/space`. A named function or empty arrow with a proved
+absent environment requires no release of that occupant. Do not create
+manual storage just for such an end on a guarded move or a resumed
+route. A real environment, manual field, held result and construction
+state keep their own storage obligations, including on replacement.
+Use the shared projection to decide work and live flags. Check mixed
+occupants in `test/output/deliveries.test.mjs`.
+
 Request part 24 `project(body,retained)` with native needs for types, places, remaining sets and actions, including containers and undelivered results. Use its work, changes, flags, regions and cases. Initialize retained flags on entry. Keep every required clear, transfer and destination even with no work.
 
 `EndRemaining` uses Whole with the supplied cleanup, Fields in reverse acquisition or declaration order as given, Range with the detached interval, or Unclaimed with the saved unpack partition. Use a decreasing native index for DescendingIndex. Advance before invoking an end. For `Lose` dispose a still-held owner, end the borrow for a view or emit nothing for Void.
@@ -262,7 +183,7 @@ Read changes in their supplied order at a start or action. Sample every guard fr
         run_end(v)?;
     }
 
-Here the successful call and the immediate error route both leave the slot empty. A guarded no-op can still change another flag. A Select enters one arm. Success joins the common suffix once. An arm failure takes its own suffix including the required shared work. Flags outside their declared scope cannot be consulted.
+Here the successful call and the immediate error route both leave the slot empty. A false guard skips the action and its changes. An action with no Rust work still applies its checked changes when enabled. A Select enters one arm. Success joins the common suffix once. An arm failure takes its own suffix including the required shared work. Flags outside their declared scope cannot be consulted.
 
 For an unfinished receiver with d absent, consider `if(c){this.a=f(); this.b=g()}else{this.b=g(); this.a=f()} check()`. If check fails both fields exist. Occupancy cannot choose their order. Use the supplied order flag and Select. The following Rust sketch assumes a direct error return after the last end. Each helper consumes its argument and replaces the saved error only on failure.
 
@@ -291,9 +212,9 @@ Keep supplied order flags across a replacement. No permutation table or Rust arr
 
 A move before a shared finalizer can leave a slot initialized on only some resumed arms. Rust does not relate its discriminator to the earlier move. Keep storage for the affected places as for guarded ends. Consume them only on their checked arm.
 
-Use Space only for genuinely addressable partial storage that cannot use separate Rust locals or Options. Its MaybeUninit payload has no automatic end. Track exactly the initialized pieces, including storage-only claims, through every commit, transfer and destruction. Use write into an empty address. Never call assume_init until fully initialized. No reference may cover an unwritten field. If a Rust-only claim has no checked action, honor its physical lifetime in its holder without inventing a source action.
+For a partially filled structure use individual field bindings. Form the struct only once all fields have arrived. On the failure path use only installed fields and the supplied end order. A conditional fallible duty can use an Option. No reference may cover an unwritten field.
 
-**A call that never ends** has the type `!`, and Rust knows that nothing follows it. An owner that is still there is not an error.
+**A call without a normal successor** retains its checked error and release edges. Use [part 2, Divergence](02-values.md#2-the-form-of-each-type) for the impossible return. Divergence alone does not end a live owner.
 
 A native panic is outside source failure. Use the panic policy of part 6. No panic is used for a normal absent value, failed check or fallible release.
 
@@ -301,110 +222,252 @@ A native panic is outside source failure. Use the panic policy of part 6. No pan
 
 For each action retain the old waiting and closing context until the selected arrival. A false guard follows success without executing the end. On actual error, save the new error in place of the old and follow this action's failure answer. Never append the original suffix after the supplied failure route. Respect Install and Lose on either path. A missing required failure route stops emission.
 
-For `m.clear()` detach all live entries before any end. Iterate detached storage, retaining the map's allocation. A reverse cursor over the detached entries can implement this loop.
+Write a common suffix once. Each failing action in the chain must name exactly its normal next action as the first action of its failure route. All such failures must have one Rust destination and surviving context. Keep the last error, applying each FailedEnd start's changes only on that failure. After the suffix take the supplied error destination if an error was saved. Otherwise take the original destination. Do not join across a Select arm boundary.
 
-    let mut error = None;
-    while let Some((key,value)) = detached.pop_last_inserted() {
-        if let Err(e) = end_value(value) { error = Some(e); }
-        if let Err(e) = end_key(key) { error = Some(e); }
-    }
-    if let Some(e) = error { break 'handler e; }
+For Clear detach the live prefix before any end, keeping capacity. For a shrinking Resize detach only the suffix. End each detached value from last to first, replacing the saved failure only on a later failure. A handler observes the resulting length even after a failed end. Storage.End empties the selected slot before beginning the same work. No transferred value can also be released by the source.
 
-The helper consumes one detached entry per step. A handler observes an empty map even after failure. For a builtPut hit install the held new value once inside EndRemaining on both paths. There is no subsequent Write.
+### Native failures
+
+Follow [part 10](10-machine.md#2-selection-and-evidence) for the selected host conversion and claim. Preserve the failure object and its original site on rethrow. A native I/O error supplies its native category and optional code before formatting. The package constructs its own detail, including absence and embedded zeros, by ordinary calls. Reading the message neither reports nor acknowledges an offer. A replacement error has a distinct identity.
 
 ## 9. Deep structures
 
-A chain of any length can be released: the release of a type that can contain itself uses no native stack that grows with the depth. Order, "exactly once" and errors are those of nested releases. The rule holds for every target. Rust's own `Drop` ends the stack at 1,000,000 nodes (R5).
+Use a loop that takes the next owned link before the current allocation ends. For branching or heterogeneous recursion, represent pending work by a closed enum for the recursive group. Store owners by value and schedule child jobs in reverse execution order. A range job owns its unvisited remainder and advances before each end. Keep failure handling in the same loop. Carry forward the last end failure and visit all remaining jobs.
 
-Use part 24's ownership group even for plain ends. Visit a child through Step only when that child has selected release work in this group. A zero-extent wrapper with no such work uses ordinary native drop. Keep erased dispatch on the same stack. A representation-only recursive allocation must also end iteratively.
-
-**The form.** Each recursive struct or enum implements `Step`. The
-runtime owns a stack of addresses, callbacks and sequence cursors. Its
-root lives in `ManuallyDrop`. Each callback consumes the owner at one
-address and queues disjoint parts in reverse order of execution.
-`emit/releases/step` passes checked parts and group to the G1 place writer for every raw field address.
-A hook runs before the fields. Its failure is saved while the remaining
-work continues. A member outside this group can use its usual release.
-For a chain with a text field and an optional next node the shape is
-
-    unsafe impl tsonic_runtime::Step for Node {
-        unsafe fn step(at: *mut Self, steps: &mut tsonic_runtime::Steps)
-            -> Result<(), tsonic_runtime::Failure> {
-            // The two fields are initialized and disjoint. The stack owns both.
-            unsafe { steps.native(&raw mut (*at).field0); }
-            unsafe { steps.visit(&raw mut (*at).field1); }
-            Ok(())
-        }
+    while let Some(mut node) = head {
+        head = node.next.take();
     }
 
-- `release_steps` pops the work, records the last failure and frees a
-  block only after its queued payload steps. A last shared owner holds
-  the collective weak count through every queued payload step.
-- **Order.** The entry for the rest of a value is under the entries of the part that is being released. So a part is complete before the next one begins. That is the order of nested calls.
-- A list is an entry whose part is the number of elements that are left, from the last to the first. An array, a map, a union and a `Shared` work in the same way with functions of the runtime.
-- An entry is an address, the address of a step function and a part: 24 bytes. A step function can name itself, so no numbers are needed.
-- **An interface value or a function value** in a group has its step in its own table ([part 4](04-functions.md#6-function-values)).
-- **A part of another group or of none** is released by a call, as everywhere else. A release that a hook starts comes from outside of the group and has a list of its own.
-- **A container of planned values**, such as a list of lists of values with a hook, gets the release function of its element: `release_list(list, Row::release)`. It needs no steps outside of a group.
-- **Closing a chain of tasks** is not a release of this kind. It runs bodies of the program, and each body is a call ([part 5](05-tasks-and-threads.md#6-closing)).
+For one owned recursive field in a homogeneous group with only bitwise siblings, read the group and ownership edges from the shared contents. A boxed optional link to the same type becomes a loop replacing the current owner with the extracted block contents. A list of that same type uses a stack of owning iterators. Push the children after the hook. Take the next child from the back of the top iterator and pop exhausted iterators. Keep the iterator until its last child has ended. Never clone a link or enqueue an address. Keep the last recorded failure across all iterations. A type or recursive wrapper directly required by an erased closure or interface step still needs the corresponding adapter. Do not remove a required adapter.
 
-By steps a node takes 19 to 20 ns, and by nested `Drop` 30 ns (R5).
-
+Invoke hooks with the complete value present before separating children. Follow the checked order for release and any residual storage. Use a typed iterator for list and array suffixes. Never recurse through native Drop on a deep owner.
 ## 10. What the platform releases by itself
 
 Rust releases a live local at scope exit. Struct fields drop in declaration order, locals in reverse declaration order. Neither rule establishes the required source order. Partial moves and native destruction are safe only for the initialized, unconsumed parts. Use native ends for automatic, unobserved pieces when the source interval and order allow them. For `let a=open(); let b=open(); a=open()` explicitly end old a at replacement, then b before new a on exit. An async frame may be destroyed only after the active route has consumed all observable duties.
 
-For an infallible planned release the emitter calls
-`tsonic_runtime::Release::release(owner)`. Generated structs implement
-the trait in cleanup order and enums select the active payload.
-`Option`, fixed arrays, lists and maps implement it once in the runtime.
-A collection mutation uses this implementation when the checked
-action requires it. Native destruction never invokes this trait implicitly. For failure use section 8.
+The type selects the trait. Use Release for an infallible type and
+TryRelease for a fallible one. The projected action selects the exit.
+For a known empty optional callback, check success of TryRelease
+without adding a failure edge. Otherwise use the supplied FailedEnd.
+For a detached range the helper completes EndRemaining and returns its
+last error. Match that result at Shorten before entering Completed.
+Native destruction never invokes either trait implicitly.
+
+A ByFlag on a plain whole slot does not itself require manual storage.
+When neither the step nor the owning root needs Release work or finish,
+retain the ordinary Rust binding. Rust already tracks whether it was
+moved. Keep independent storage requirements for construction, saved
+returns and resumed control. Supply only actual storage needs to shared
+project. Its work and flag answers still decide every explicit action.
+This rule grants no wholeEnd permission on a guarded action.
+
+For an infallible class hook, Layout can select Rust Drop when the
+class has no finish duty, recursive group or stored loan, cannot be
+copied itself and all its fields are bitwise copies with no end work.
+Such a hook sees a complete receiver and no field ever has to move
+out of a Drop type. Put the hook in Drop alone. The selected Release
+entry consumes the owner by dropping it, including when called from
+a collection or a replacement.
+
+At a direct synchronous return to Caller or CallerError with only one
+action, ask shared wholeEnd for that action. For a Drop type in an
+ordinary Rust binding let scope exit consume that owner after the result
+has been saved. Preserve flag changes at the action. This rule excludes
+construction, manual storage, pending values, suspended frames, walks,
+and held replacements. Keep explicit ends at all other destinations
+and where several actions require a particular order. Never extend
+permission from one occurrence to another.
 
 ## 11. Tests
 
 | Proof | Group |
 | --- | --- |
-| only G1 owners emit raw addresses or pointer casts. Inspect lifetime and access for native references in storage and arguments. | structure |
+| Forbid unsafe output and inspect lifetimes, projections and native reference intervals. | structure |
 | loans in locals, results, fields and unions (sections 2 to 6), closures made in a round of a loop, the order of releases on every way out, errors of releases | cases: `loans`, `closures`, `failure`, `unions` |
 | the same cases in Miri with both models, and no block that is left | memory |
 | a loan of a temporary that leaves its block, and a field that gets a value after its value was moved out | programs: `lent`, `holes` |
 | owners of a library in a local, a list and a class, whose last use is before the end of their scope | command |
 | a weak owner that sees the end of the last owner | programs: `weak` |
-| 300,000 values inside of each other: through the last part and the first, a list, a map, a union, an interface value, an environment and a `Shared` | programs: `deep` |
+| 300,000 nested values reached through fields, lists, unions, interfaces and captures | memory |
 | a function with many owners: the size of the output grows linearly | output |
 
 ### Public result references
 
-For a synchronous direct loan, `emit/adapters/entry` uses the result
-binding of the selected closed signature. Assign one lifetime to the
-result and to every input named by that binding, accounting for the
-receiver. Other inputs keep independent elided lifetimes. The root calls
-the internal function once, propagates a failure before dereferencing
-anything, and reborrows any erased result under that contract. An
-ordinary scalar read represented by a value needs no wrapper. A nullable pointer loan becomes `Option<&'a T>` on both sides of
-the boundary. Convert its present arm to or from `NonNull` in the
-adapter. A result with erased stored loans uses an opaque
-`Borrowed<'a, T>` with a private value and lifetime marker. A common
-lifetime binds the inputs contributing to one result position. An owned input carrying that
-loan transfers its wrapper inside the adapter. For planned storage
-the nested type is `Borrowed<'a, Owned<T>>`, so dropping the outer
-wrapper releases the owner while the inputs are still live.
-For an aggregate input whose loans do not occur in the result,
-carry the lifetimes of its actual borrowed fields with elision where possible, including arrays and containers.
-For a read union with multiple payloads wrap the entire loan enum when
-any arm carries an address. Keep scalar unions by value and use
-`Option<&T>` for a single nullable pointer. A consuming parameter transfers the wrapper.
-A read parameter borrows it and projects the value for the call. If the
-result depends on that input, its lifetime cannot exceed this borrow.
-Map Leaf to its result position, Common to the named common origin and Subtree to every affected descendant. Apply carried and inputDepth at the named input prefix. Map the receiver separately before numbering other inputs. Never end backing through a view.
-For `origins<V,{left:a,right:b}>` use `View<'a,'b>` with each field bound separately. A common lifetime is sufficient only when it preserves every use.
+Give a direct synchronous result a lifetime tied to its actual contributing inputs, counting the receiver separately. Map Leaf to its result position, Common to the common path and Subtree to all affected descendants. Preserve carried paths and input depth. Elide lifetimes only where Rust infers the same relation. Use `Option<&'a T>` for a nullable read.
+
+Declare borrowed fields with lifetimes. Use `View<'a,'b>` for independently available fields with distinct supports, including inside containers. A public caller can reborrow the view for mutation, without consuming its owner. Keep the incoming lifetime through every call that returns a projection. Test independent returns, two changes through one public view and exactly one end of a planned owner.
 
 For an owned input or result with planned release, the Rust boundary
 uses `tsonic_runtime::Owned<T>`. Store the value and its release function
-together. The adapter checks the loop before transferring an input, even
+together. The adapter validates the required caller context before transferring an input, even
 for the first poll of an async entry. Until then the caller's wrapper
 retains the obligation. A successful result receives the release policy
 of its closed payload. Explicit release takes the value and reports its error. At a host boundary only, accidental abandonment of an ordinary owner reports an otherwise unhandled release error through the loop. Generated code always takes the checked route.
-A value with requiresFinish requires explicit consumption. There is no automatic finish on Drop. If a host can abandon such a duty, expose it only under an explicit caller contract. Never make Rust memory safety depend on Drop running.
+A value with requiresFinish requires explicit consumption. There is no automatic finish on Drop. For `make(): Work` with an @finish method, emit `#[must_use = "Finish this value exactly once by passing it to a consuming operation."]` on the Rust struct when TypeContents.finish holds. This gives callers a diagnostic even through a re-export. Test an ignored result and a consuming call. Never make Rust memory safety depend on Drop running.
 An empty wrapper has no remaining duty. Captures held by native code obey the same transfer and release rules.
+
+## 12. Place and storage rows
+
+| Checked form | Source example | Shared fact | Rust or condition |
+|---|---|---|---|
+| `PlaceRoot.SlotId` | `x` | Slot, type and scope | `let v = x` |
+| `PlaceRoot.ModuleConstantId` | `return table[0]` | Module constant identity | `&TABLE` |
+| `FieldStep` | `p.x` | Layout position | `p.x` |
+| `SharedStep` | `v.name` | Position for each possible arm | `match a { V::A(t)=>t.x, V::B(t)=>t.x }` |
+| `ElementStep` | `xs[i]` | Saved index and matching bound or admitted projection | `xs[i as usize] after the bound` |
+| `ArmStep` | `if (is<A>(v)) see(v)` | Active alternative | `if let Some(v) = x { use_x(v) }` |
+| `TargetStep` | `n += 1` | Referent of n passed for change | `*p` |
+| `Operand.PlaceId` | `x + y` | Observe when operation runs | `a.x` |
+| `Operand.ConstantId` | `x + 1` | Read constant | `2i32` |
+| `Taken.SlotId` | `f(move(x))` | Prepared input transfers once | `let item = v` |
+| `Taken.ConstantId` | `f(1)` | Constant delivery | `2i32` |
+| `InputSlot` | `function f(x: X) {}` | Position including receiver | `fn f(x:i32) {}` |
+| `CaptureSlot` | `() => x` | Environment position | `env.x` |
+| `localSlot` | `let x = a` | Writable name or handler | `let mut x = 0` |
+| `constantSlot` | `const x = a` | Single initialization per entry | `let x = 1` |
+| `temporarySlot` | `f(g())` | Prepared value or loan | `let arg = f()` |
+| `loopSlot` | `for (const x of xs) use(x)` | Progress or source | `let mut iter = xs.iter()` |
+| `resultSlot` | `return x` | Prepared transfer or constructor receiver | `return x` |
+| `Own` | `x: owned<X>` | Owner and remaining duties | `let next = v` |
+| `Read` | `x: borrow<X>` | Shared observation | `&v` |
+| `Change` | `x: mut<X>` | Exclusive change | `&mut v` |
+| `Constant lifetime` | `return null` | Constant or absent backing | `&TABLE or None` |
+| `Path hold` | `xs[i] += f()` | Pin to Unpin, no access granted | `let i = index()` |
+| `Single observation` | `if (is<A>(v)) f()` | Use order and original permission | `a.field0` |
+| `Call only` | `see(p.x)` | Input rule, until and no retention | `f(&a.x)` |
+| `Local or reborrow` | `const y: borrow<X> = p.x` | Support chain, through and parent | `let x = &mut p.x` |
+| `Round` | `for (const x of xs) see(x)` | Progress, body scope and continue | `for x in &xs { f(x) }` |
+| `Two disjoint ranges` | `const [a, b] = s.split(i)` | Split results and separate support | `xs.split_at_mut(i)` |
+| `Through result` | `return p.x` | ResultBinding, receiver or input and carried path | `fn id(x:&T)->&T { x }` |
+| `Through aggregate` | `const v = { item: p }` | Field mode and TypeContents | `View { x: &a }` |
+| `Through closure` | `const f = () => p.x` | Capture.source, value, use and content | `\|\| f(&x)` |
+| `Through interface` | `readAsInterface(p)` | Delivery, view, owned and incoming edges | `&shape as &dyn Shape` |
+| `Through callback or provider` | `subscribe(f)` | retained, calls.later and calls.overlapping | `visit(&x)` |
+| `Through suspension` | `use(x, await next())` | frame, live supports, indices and stableAddress | `child.await with saved supports` |
+| `Through cleanup` | `try { f() } finally { use(x) }` | Action uses, waiting and closing | `release(view)` |
+| `Thread or device` | `launch(kernel)` | sendable, shareable, transfer, device plan | `no Rust for launch(kernel)` |
+| `Local storage` | `const f = () => n` | inside permission and repetition | `let f = \|\| n` |
+| `Escaping storage` | `return () => n` | No inside proof, retain captures | `move \|\| n with owned captures. Box only for retained dynamic shape.` |
+| `Frame storage` | `await work()` | Frame containment, maker and recursion group | `core::pin::pin!(future)` |
+| `Stable storage` | `use(xs[i], await f())` | LivePlace.stableAddress and held paths | `let i = pos` |
+| `Captured owner` | `() => move(x)` | Capture value mode Own | `move \|\| consume(x)` |
+| `Captured read` | `() => see(x)` | Capture value mode Read | `\|\| read(&x)` |
+| `Captured change` | `() => bump(x)` | Capture value mode Change | `\|\| edit(&mut x)` |
+| `Capture without environment` | `const f = twice` | Known target and FunctionEnd | `fn twice(x:i32)->i32 { x.wrapping_add(x) }` |
+| `Storage needs` | `bump(p.x)` | LoanFlow nodes, same, crosses, replaced, changed, compared, owned and outside | `&a.x` |
+| `Last use` | `see(p)` | LoanSources.of, lastUses and lastOperations | `End the right at last use. Explicit drop(guard) for an observable unlock.` |
+
+## 13. Departure and release rows
+
+| Checked form | Source example | Shared fact | Rust or condition |
+|---|---|---|---|
+| `EnterBody` | `function f(): void {}` | Root entry | `fn f() {}` |
+| `Edge` | `f()` | Operation and way | `match step() { Ok(v)=>v, Err(e)=>return Err(e) }` |
+| `Empty` | `if (b) {}` | Empty block identity | `{}` |
+| `Replace` | `x = y` | Held incoming value and old parts | `slot = next` |
+| `Shorten` | `xs.clear()` | Detached range | `tail.rev()` |
+| `Suspend` | `await t` | Actual pause and frame | `t.wait().await` |
+| `FailedEnd` | `xs.clear()` | Suffix after consumed duty | `Err(e) => finish_error(e)` |
+| `completed` | `f()` | Normal edge | `Ok(v) => v` |
+| `failed` | `throwingCall()` | Operation error | `Err(e) => return Err(e)` |
+| `closed` | `yield x` | Immediate close | `Closed(c) => return Closed(c)` |
+| `left` | `break` | Transfer | `return v` |
+| `yes` | `if (b) f()` | True block | `if cond { yes() }` |
+| `no` | `if (b) f(); else g()` | False block | `else { no() }` |
+| `ended` | `for (const v of xs) f(v)` | Exhaustion block | `None => break` |
+| `Normal` | `f()` | Ordinary reason | `{}` |
+| `Returning` | `return x` | Saved transfer | `Hold the returning value through outstanding ends` |
+| `Raising` | `throw e` | Error slot | `return Err(e)` |
+| `Breaking` | `break` | Leave loop | `Leave the designated loop` |
+| `Continuing` | `continue` | Enter step | `Enter step or continue a step-free loop` |
+| `ClosingBody` | `await t` | Closing with optional error | `return Closed(end)` |
+| `Result.Void` | `return` | No occupant | `return ()` |
+| `Result.Value` | `return x` | Slot, type and mode | `return result` |
+| `Possible` | `f()` | Route and first action | `drop(x)` |
+| `Impossible` | `if (false) f()` | Proof id | `no code for this start` |
+| `Unreachable` | `if (false) f()` | No entry | `no arm for an unreachable start` |
+| `ExcludedArm` | `if (x !== null) see(x)` | Branch proof | `no branch for excluded arm` |
+| `ResolvedEffect` | `infallible()` | Excluded error | `f() without error branch` |
+| `ProvedCheck` | `a[0]` | Admitted bound when a check exists | `xs[i] with no separate Bound call` |
+| `NoSuchOutcome` | `!ok` | Inapplicable outcome | `no branch for absent outcome` |
+| `First` | `{ f() }` | Block entry | `fall through to first()` |
+| `Next` | `f(); g()` | Next operation | `fall through to next()` |
+| `Completed` | `if (ok) f()` | Enclosing completion | `{}` |
+| `LoopBody` | `while (ok) f()` | Start round | `fall through to body()` |
+| `LoopStep` | `continue` | Run step | `Fall through or break to the real step` |
+| `AfterLoop` | `break` | Loop completion | `break with a label only for an outer loop` |
+| `Handler` | `catch (e) { g(e) }` | Bind error | `Err(e) => recover(e)` |
+| `Finalizer` | `finally { close() }` | Save Waiting | `finish()` |
+| `Paused` | `await t` | Contextual frame | `no extra jump at await` |
+| `ResumeWaiting` | `finally { f() }` | Restore saved route | `Resume the saved route with its work` |
+| `Caller` | `return x` | Deliver result | `return x` |
+| `CallerError` | `throw e` | Deliver error | `return Err(e)` |
+| `Closer` | `yield x` | Close with optional failure | `return Closed(end)` |
+| `Stop` | `stop()` | Terminal destination | `unreachable!()` |
+| `RunEnd` | `{ const t = open() }` | Release place, type, guard and plain | `Call the selected end, then follow its FailedEnd on error` |
+| `Select` | `if (b) take(move(x))` | Select path, then suffix | `if live { drop(x) }` |
+| `Install` | `x = move(y)` | Install once even after old end fails | `slot = next` |
+| `EndRemaining` | `xs.clear()` | Advance cursor before each end | `End a detached suffix in reverse, advance before each end` |
+| `Lose` | `try { return x } finally { throw e }` | Dispose displaced result or relinquish loan | `Release a displaced pending result or relinquish its loan` |
+| `Always` | `{ const x = open() }` | Unconditional duty | `drop(x)` |
+| `ByFlag` | `if (ok) consume(move(x))` | Test occupancy bit | `if flag { drop(x) }` |
+| `IfReady` | `yield item` | Unclaimed offer at close | `if let Some(v)=slot.take(){ drop(v) }` |
+| `FirstStore` | `let x = f()` | No old occupant | `Initialize once, no old end` |
+| `Occupied` | `x = f()` | Old parts | `End occupied parts and install as prescribed` |
+| `Replacement.Conditional` | `if (b) consume(move(x)); x = f()` | Flag selects replacement | `Use the indicated presence bit before ending the old occupant` |
+| `Whole` | `x = move(y)` | Remaining whole storage | `drop(owner)` |
+| `Range` | `xs.resize(0, v)` | Detached interval | `xs[start..end].iter().rev()` |
+| `ReverseDeclaration` | `{ const p = makePair() }` | Complete fields, last first | `drop(last)` |
+| `DescendingIndex` | `xs.clear()` | Elements, last first | `items.into_iter().rev()` |
+| `NoEnd` | `const n = 1` | No release | `()` |
+| `Storage` | `let xs: int32[] = []` | Storage only | `drop(xs)` |
+| `Cleanup` | `const x = open()` | Hook then remaining parts | `x.try_release()` |
+| `FieldPart` | `p.x` | Owned field | `End x.field at its scheduled action` |
+| `ArmPart` | `x: A \| B` | Active payload | `if let Some(v)=x { drop(v) }` |
+| `ElementsPart` | `xs: X[]` | Live elements | `xs.into_iter().rev()` |
+| `PayloadPart` | full interior cell | selected cleanup of its contained value | Consume the enclosed element once. |
+| `Partial construction` | `new X(f())` | Reverse acquisition before completion | `let x = first()` |
+| `FlagChange at Start` | `x = v` | Guarded update at departure | `live = true` |
+| `FlagChange at Action` | `xs.clear()` | Ordered action change, unless flag | `live = false` |
+| `FrameSignal.Value` | `await t` | Successful delivery | `Delivered(v)` |
+| `FrameSignal.Error` | `await t` | Error delivery | `Failed(e)` |
+| `FrameSignal.Request` | `yield x` | Next request | `items.start().await` |
+| `FrameSignal.Exhausted` | `for await (const v of s) f(v)` | End delivery | `None` |
+| `NeverFails` | `return 1` | No escaping failure | `fn f() -> i32 { 0 }` |
+| `ReleaseFailureOnly` | `{ const s = items() }` | Only an end can fail | `Result for an escaping end error even without a written throw` |
+| `WrittenFailurePossible` | `throw e` | Written error path | `return Err(e)` |
+
+## 14. Rights and backing
+
+| Checked form | Source example | Shared fact | Rust or condition |
+|---|---|---|---|
+| `OriginExtent.Leaf` | `return p.x` | ResultOrigin path, access and input depth | `&a.x` |
+| `OriginExtent.Common` | `return p` | ResultOrigin path, access and input depth | `&a.x` |
+| `OriginExtent.Subtree` | `return p.items` | ResultOrigin path, access and input depth | `&a` |
+| `UseAction.Read` | `x+y` | Use order, support and until | `a.x` |
+| `UseAction.Change` | `xs.add(x)` | Use order, support and until | `a.x = v` |
+| `UseAction.Take` | `move(x)` | Use order, support and until | `let next = x` |
+| `UseAction.Put` | `x=y` | Use order, support and until | `slot = value` |
+| `UseAction.Lend` | `see(x)` | Use order, support and until | `&x` |
+| `UseAction.End` | `xs.clear()` | Use order, support and until | `drop(x)` |
+| `Subject.PlaceId` | `p.x` | Use.subject | `a.x` |
+| `Subject.SlotId` | `f(g())` | Use.subject | `let x = v` |
+| `Subject.ConstantId` | `f(1)` | Use.subject | `2i32` |
+| `Recipient.PlaceId` | `p.x=v` | Use.recipient | `a.x = v` |
+| `Recipient.SlotId` | `const y=x` | Use.recipient | `slot = v` |
+| `Recipient.Callee` | `f(x)` | Use.recipient | `f(v)` |
+| `Recipient.Thread` | `saveReport()` | Use.recipient | `t.background(site)?` |
+| `Recipient.None` | `return v` | Use.recipient | `return v` |
+| `PartPath.FieldPart` | `p.x` | TypeContents edge and selection | `a.x` |
+| `PartPath.ArmPart` | `is<A>(v)` | TypeContents edge and selection | `Some(x)` |
+| `PartPath.ArgumentPart` | `xs[0]` | TypeContents edge and selection | `Vec<T>` |
+| `PartPath.WeakPart` | closed part edge | the supplied type and position | Follow only the published edge labels. |
+| `PartPath.DeliveryPart` | `r.f()` | TypeContents edge and selection | `&view` |
+| `PartPath.InputPart` | `f(x)` | TypeContents edge and selection | `f(x)` |
+| `PartPath.ResultPart` | `return x` | TypeContents edge and selection | `return x` |
+| `PartPath.ImplementationPart` | `const r: Reader = x` | TypeContents edge and selection | `impl Shape for Circle {}` |
+| `PartPath.CapturePart` | `() => x` | TypeContents edge and selection | `env.x` |
+| `Retained.TypeId` | `new X()` | project on checked actions and flags | `drop(x)` |
+| `Retained.PlaceId` | `p.x` | project on checked actions and flags | `drop(a.x)` |
+| `Retained.RemainingPartsId` | `xs.clear()` | project on checked actions and flags | `tail.rev()` |
+| `Retained.ActionId` | `x=y` | project on checked actions and flags | `x.try_release()` |

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use crate::{Failure, times::Schedule, turns::Loop};
 use std::cell::{Cell, RefCell};
 use std::future::Future;
@@ -7,7 +9,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 pub use crate::poller::{Watch, watch, interrupt};
-pub use crate::pool::{answer, work, Sender};
+pub use crate::pool::{answer, work, Sender, submit};
 pub use crate::times::Timer;
 pub use crate::turns::drive as finish;
 /// Blocking waits since the current loop started. Zero outside a loop.

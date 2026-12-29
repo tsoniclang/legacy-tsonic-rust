@@ -14,7 +14,7 @@ import type { Program } from "@program/rows/program";
 import { placeText } from "../frame/link.js";
 import { taken } from "../slots/operand.js";
 import { Launch } from "../../tree/expression.js";
-import { Assign, Group, Delivery, Evaluate, Offer, Request, RequestExits, type Statement } from "../../tree/statement.js";
+import { walkRound, immediateTask, Assign, PinnedFrame, Group, Delivery, Evaluate, Offer, Request, RequestExits, type Statement } from "../../tree/statement.js";
 import type { Tree } from "../../tree/tree.js";
 import type { Ending } from "../releases/ending.js";
 import { starts } from "./control.js";
@@ -24,10 +24,14 @@ export function launch(tree: mut<Tree>, ending: Ending, program: Program, id: Op
     const op = row.operation;
     if (!is<Call>(op) || !is<Id<InstanceKey>>(op.target)) return statement;
     const instance = program.instance(op.target);
-    if (!instance.form.waits || instance.form.yields) return statement;
-    if (!is<Assign>(statement)) throw new Error("Missing task destination");
+    if (!instance.form.waits && !instance.form.yields) return statement;
+    const result = op.result;
+    const local: uint32 = result === null ? 0 : ending.frame.uses.localFrame(result.position);
+    if (instance.form.yields && local === 0) return statement;
+    if (!is<Assign>(statement)) throw new Error("Missing frame destination");
     const type = program.types.argument(instance.signature.result, 0);
     const release = ending.frame.layout.releasePolicy(type);
+    if (local > 1) return new PinnedFrame(statement.target, statement.value, release, local);
     const task = new Launch(statement.value, placeText(program, row.origin), release, false, null);
     return new Assign(statement.target, tree.expressions.add(task));
 }
@@ -35,6 +39,7 @@ export function launch(tree: mut<Tree>, ending: Ending, program: Program, id: Op
 // These lists retain the exact starts for all waiting contexts. Only a
 // synchronous producer request has no frame and uses direct edges.
 export class Outcomes {
+    readonly operation: OperationId;
     readonly pauses: IdList<Departure>;
     readonly failed: IdList<Departure>;
     readonly closed: IdList<Departure>;
@@ -43,6 +48,7 @@ export class Outcomes {
     readonly ready: Id<Slot> | null;
 
     constructor(code: Verified, id: OperationId) {
+        this.operation = id;
         const op = code.body.row(id).operation;
         const direct = is<Advance>(op) && is<Produce>(op.item) && !op.item.waits;
         this.pauses = direct ? new IdList<Departure>() : starts(code, id, null);
@@ -88,17 +94,24 @@ export function wait(tree: mut<Tree>, ending: Ending, program: Program, id: Oper
         if (value === null) throw new Error("Missing task value");
         const target = op.result;
         const failed = ending.block(tree, paths.failed, false);
-        const row = new Delivery(value, target === null ? null : ending.frame.name(target), failed, closed);
+        const task = op.task;
+        const direct = is<Id<Slot>>(task) && ending.frame.uses.localFrame(task.position) === immediateTask;
+        if (!direct) tree.usage.wait = true;
+        const row = new Delivery(value, target === null ? null : ending.frame.name(target), failed, closed, direct);
         out.append(tree.addStatement(row));
     } else if (is<Yield>(op)) {
         const value = taken(tree, ending.frame, program, op.value);
         const ready = paths.ready;
         if (value === null || ready === null) throw new Error("Missing ready item");
-        const policy = ending.frame.layout.releasePolicy(code.body.slot(ready).type);
-        out.append(tree.addStatement(new Offer(value, policy, closed)));
+        // A synchronous request always claims its item before another close.
+        const policy: uint32 = ending.frame.waits ? ending.frame.layout.releasePolicy(code.body.slot(ready).type) : 0;
+        const offer = new Offer(value, policy, closed);
+        if (ending.frame.layout.rounds.forwarding(ending.frame.uses.body, id)) tree.forward(offer);
+        out.append(tree.addStatement(offer));
     } else if (is<Start>(op)) out.append(tree.addStatement(new Offer(null, 0, closed)));
     else throw new Error("Expected a suspension");
-    ending.paths(tree, paths.completed, false, out);
+    if (is<Await>(op) && paths.completed.count() === 0) ending.stop(tree, out);
+    else ending.paths(tree, paths.completed, false, out);
     return new Group(tree.block(out));
 }
 
@@ -110,8 +123,10 @@ export function request(tree: mut<Tree>, ending: Ending, op: Advance, paths: Out
     const failed = ending.block(tree, paths.failed, false);
     const closed = ending.block(tree, paths.closed, true);
     const exits = new RequestExits(exhausted, failed, closed);
-    const row = new Request(ending.frame.name(op.source), ending.frame.name(item.value), item.waits, exits);
-    out.append(tree.addStatement(row));
+    const mode = ending.frame.layout.rounds.mode(ending.frame.uses.body, paths.operation);
+    const row = new Request(ending.frame.name(op.source), ending.frame.name(item.value), item.waits, exits, mode);
+    if (mode !== 0) tree.begin(row);
+    if (mode !== walkRound) out.append(tree.addStatement(row));
     ending.paths(tree, paths.completed, false, out);
     return new Group(tree.block(out));
 }
@@ -122,5 +137,6 @@ export function detach(tree: mut<Tree>, ending: Ending, program: Program, id: Op
     if (!is<Background>(op)) return null;
     const value = taken(tree, ending.frame, program, op.value);
     if (value === null) return null;
+    tree.usage.launch = true;
     return new Evaluate(tree.expressions.add(new Launch(value, placeText(program, row.origin), 0, true, null)));
 }

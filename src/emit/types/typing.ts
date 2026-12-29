@@ -1,7 +1,7 @@
 import { optionalPayload } from "@program/types/type-contents";
 import { Id } from "@base/identity/id";
 import type { Layout } from "../../layout/layout.js";
-import type { borrow, mut } from "@platform/core";
+import { type borrow, is, type mut } from "@platform/core";
 import type { Tree } from "../../tree/tree.js";
 import type { Program } from "@program/rows/program";
 import { arrowPath } from "../../selection/names.js";
@@ -10,9 +10,11 @@ import { readPath, viewPath } from "../../layout/view.js";
 import { kindStaticValue, kindUInt32, kindString, kindUnion, kindTask, kindSequence, kindAsyncSequence, kindInterface, kindCallable, kindShared, kindWeak, kindGuard, kindMutex, kindAtomic, hasEntries, kindSet, kindArray, kindList, kindSlice } from "@types/domains/domains";
 import { readPassing } from "@types/rows/type-rows";
 import type { PassingMode, TypeId } from "@types/rows/type-rows";
-import { structPath } from "../../layout/class.js";
+import { nativeOwner, pointerClass } from "../../layout/class.js";
 import { pointer } from "../../layout/loan.js";
 import { loanPath, nullable, tagged, unionPath } from "../../layout/union.js";
+import { Word, type Carrier } from "@types/rows/carrier";
+import { representation, wordType } from "../../machine/instruction.js";
 import { scalarType } from "../../layout/shape.js";
 import { Type } from "../../tree/type.js";
 
@@ -28,10 +30,9 @@ export class Forms {
 
 function resource(forms: Forms, id: TypeId): string | null {
     const kind = forms.program.types.kind(id);
-    if (kind.same(kindTask)) return "tsonic_runtime::task::Task";
+    if (kind.same(kindTask)) return forms.layout.application ? "crate::tsonic_driver::Task" : "tsonic_runtime::task::Task";
     if (kind.same(kindSequence)) return "tsonic_runtime::sequence::Sequence";
     if (kind.same(kindAsyncSequence)) return "tsonic_runtime::sequence::AsyncSequence";
-    if (kind.same(kindAtomic)) return "tsonic_runtime::atomic::Atomic";
     if (kind.same(kindMutex)) return "tsonic_runtime::mutex::Mutex";
     if (kind.same(kindGuard)) return "tsonic_runtime::mutex::Guard";
     if (!kind.same(kindShared) && !kind.same(kindWeak)) return null;
@@ -52,9 +53,10 @@ export function nativeArgument(tree: mut<Tree>, forms: Forms, id: TypeId): Type 
     if (forms.program.types.kind(id).same(kindStaticValue)) {
         const value = forms.program.types.staticValue(id);
         if (!value.kind.same(kindUInt32)) return null;
-        return new Type(decimal(value.bits.low), null, null, null);
+        return new Type(decimal(value.bits.word3), null, null, null);
     }
     if (forms.program.types.kind(id).same(kindString)) return new Type("String", null, null, null);
+    if (nativeOwner(forms.program, id)) return new Type(forms.layout.structs.path(id), null, null, null);
     return valueType(tree, forms, id);
 }
 
@@ -76,11 +78,26 @@ export function valueType(tree: mut<Tree>, forms: Forms, id: TypeId): Type | nul
     return tree.types.at(row);
 }
 
+function machineType(tree: mut<Tree>, forms: Forms, row: Carrier): Type | null {
+    const program: borrow<Program> = forms.program;
+    const address = is<Word>(row.kind) && pointerClass(program, row.element);
+    const element = address ? nativeArgument(tree, forms, program.types.argument(row.element, 0)) :
+        valueType(tree, forms, row.element);
+    if (element === null) return null;
+    return representation(tree, row, program.types.kind(row.element), element, address);
+}
+
 function buildValue(tree: mut<Tree>, forms: Forms, id: TypeId): Type | null {
     const program: borrow<Program> = forms.program;
+    const carrier = program.types.carrier(id);
+    if (carrier !== null) return machineType(tree, forms, carrier);
     const kind = program.types.kind(id);
     if (kind.same(kindInterface)) return new Type(concat("::std::boxed::Box<dyn ", concat(viewPath(id), ">")), null, null, null);
-    if (kind.same(kindCallable)) return new Type(arrowPath(id), null, null, null);
+    if (kind.same(kindCallable)) {
+        const path = arrowPath(id);
+        tree.usage.name(path);
+        return new Type(path, null, null, null);
+    }
     if (tagged(program, id)) {
         const choice = new Type(unionPath(id), null, null, null);
         if (!nullable(program, id)) return choice;
@@ -91,6 +108,13 @@ function buildValue(tree: mut<Tree>, forms: Forms, id: TypeId): Type | null {
         const payload = armType(tree, forms, arm);
         if (payload === null) return null;
         return new Type("Option", tree.types.add(payload), null, null);
+    }
+    if (kind.same(kindAtomic)) {
+        const payload = program.types.argument(id, 0);
+        const payloadKind = program.types.kind(payload);
+        if (!pointerClass(program, payload)) return wordType(tree, payloadKind, null);
+        const type = nativeArgument(tree, forms, program.types.argument(payload, 0));
+        return type === null ? null : wordType(tree, payloadKind, type);
     }
     const wrapper = resource(forms, id);
     if (wrapper !== null) {
@@ -106,7 +130,10 @@ function buildValue(tree: mut<Tree>, forms: Forms, id: TypeId): Type | null {
         if (value === null) return null;
         return new Type("tsonic_runtime::map::Map", first, null, value);
     }
-    if (program.fieldsOf(id) !== null || program.classLayout(id) !== null) return new Type(structPath(id), null, null, null);
+    if (program.fieldsOf(id) !== null || program.classLayout(id) !== null) {
+        const item = new Type(forms.layout.structs.path(id), null, null, null);
+        return nativeOwner(program, id) ? new Type("tsonic_runtime::Native", tree.types.add(item), null, null) : item;
+    }
     if (!kind.same(kindList) && !kind.same(kindArray) && !kind.same(kindSlice)) return scalarType(kind);
     const item = valueRow(tree, forms, program.types.argument(id, 0));
     if (item === null) return null;
@@ -133,9 +160,12 @@ export function contentType(tree: mut<Tree>, forms: Forms, id: TypeId, mode: Pas
         const inner = tree.types.add(new Type(object, null, null, null));
         return new Type(input ? "&" : "*const", inner, null, null);
     }
-    const row = valueRow(tree, forms, id);
-    if (row === null) return null;
-    if (!pointer(forms.program, id, mode, forms.layout)) return tree.types.at(row);
+    const storage = valueRow(tree, forms, id);
+    if (storage === null) return null;
+    const value = tree.types.at(storage);
+    if (!pointer(forms.program, id, mode, forms.layout)) return value;
+    const inner = value.inner;
+    const row = value.name === "tsonic_runtime::Native" && inner !== null ? inner : storage;
     if (input) return new Type(mode.mutable() ? "&mut" : "&", row, null, null);
     return new Type(mode.mutable() ? "*mut" : "*const", row, null, null);
 }

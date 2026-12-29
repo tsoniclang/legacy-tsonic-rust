@@ -11,6 +11,8 @@ pub mod number;
 mod small;
 #[path = "storage/place.rs"]
 pub mod place;
+#[path = "storage/machine.rs"]
+pub mod machine;
 #[path = "storage/space.rs"]
 mod space;
 #[path = "async/start.rs"]
@@ -25,7 +27,7 @@ pub use text::{Text, join, template};
 
 #[path = "storage/guard.rs"]
 mod guard;
-pub use guard::{native, native_future, native_iterator};
+pub use guard::{Native, native, native_future};
 
 #[path = "text/needle.rs"]
 mod needle;
@@ -47,7 +49,7 @@ pub mod number_text;
 
 #[path = "sharing/releases.rs"]
 mod releases;
-pub use releases::{Owned, Release, TryRelease, remember};
+pub use releases::{Owned, Release, ReleaseWith, TryRelease, TryReleaseWith, remember};
 #[path = "sharing/count.rs"]
 pub mod count;
 #[path = "sharing/shared.rs"]
@@ -56,6 +58,8 @@ pub mod shared;
 pub mod atomic;
 #[path = "sharing/mutex.rs"]
 pub mod mutex;
+#[path = "sharing/scope.rs"]
+pub mod scope;
 
 #[path = "storage/function.rs"]
 pub mod function;
@@ -95,7 +99,7 @@ mod block;
 pub use block::Block;
 #[path = "sharing/steps.rs"]
 mod steps;
-pub use steps::{Step, Steps, release_steps};
+pub use steps::{Step, Steps, release_steps, release_steps_with};
 
 #[path = "storage/unknown.rs"]
 pub mod unknown;

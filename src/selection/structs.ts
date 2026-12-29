@@ -1,10 +1,12 @@
+import { domainInt64, domainUInt64 } from "@names/declarations/standard";
+import { concat } from "../platform/format.js";
 import { optionalPayload } from "@program/types/type-contents";
 import type { Entry } from "@program/rows/boundary";
 import { TextIndex } from "@base/text/text-index";
 import { findUnits } from "@platform/strings";
-import type { FieldName } from "../layout/class.js";
+import { type FieldName, pointerClass } from "../layout/class.js";
 import type { InterfaceLayout, ClassLayout } from "@core/storage/layout";
-import { validPath, type Links } from "./links.js";
+import { validPath, type Links, type Providers } from "./links.js";
 import { siteOf, Refusal } from "@program/targets/refusal";
 import { appendRow, createList, type List, rowAt, rowCount } from "@platform/list";
 import { Id } from "@base/identity/id";
@@ -17,6 +19,27 @@ import type { Selection } from "@program/targets/selection/selection";
 import { tagged } from "../layout/union.js";
 import { kindInterface, kindCallable, kindShared, kindWeak, kindMutex, kindGuard, kindTask, kindSequence, kindAsyncSequence, kindMap, kindSet, kindArray, kindList, kindSlice } from "@types/domains/domains";
 import type { TypeId, TypeRow } from "@types/rows/type-rows";
+
+// The shared rules establish the receiver, passing modes and result
+// origins. The selected Rust link supplies the exact native payload.
+function payloads(program: Program, providers: Providers, classes: Links): Refusal | null {
+    let file: TypeId | null = null;
+    for (let i: uint32 = 0; i < providers.externals.count(); i += 1) {
+        const row = program.external(providers.externals.at(i));
+        const role = row.rules.effects.runtime ?? "";
+        if (role !== "io.adopt" && role !== "io.file") continue;
+        const signature = row.signature;
+        const type = role === "io.file" ? signature.result : program.input(program.at(signature.inputs, 0)).type;
+        const layout: borrow<ClassLayout | null> = program.classLayout(type);
+        const id = layout === null ? null : layout.form.external;
+        const link = id === null ? null : classes.find(id);
+        if (link === null || link.path !== "std::fs::File" || program.copies(type) || (file !== null && file.position !== type.position)) {
+            return new Refusal("RUST_LINK", "The endpoint payload must be the same owned std::fs::File", siteOf(program, row.origin));
+        }
+        file = type;
+    }
+    return null;
+}
 
 // Only Rust public surface types need a separate ordering at the start of the list.
 export class OutputStructs {
@@ -59,7 +82,9 @@ export class OutputStructs {
         }
     }
 
-    resolve(this: mut<OutputStructs>, program: Program, classes: Links, fields: List<FieldName>): Refusal | null {
+    resolve(this: mut<OutputStructs>, program: Program, classes: Links, fields: List<FieldName>, selection: Selection, providers: Providers): Refusal | null {
+        let endpoint = false;
+        let lease = false;
         for (let i: uint32 = 0; i < this.types.count(); i += 1) {
             const layout: borrow<ClassLayout | null> = program.classLayout(this.types.at(i));
             const id = layout === null ? null : layout.form.external;
@@ -67,16 +92,33 @@ export class OutputStructs {
                 appendRow(this.native, "");
                 continue;
             }
+            const role = layout.form.runtime;
             const link = classes.find(id);
-            if (link === null || !validPath(link.path)) {
-                return new Refusal("RUST_LINK", "Expected exactly one native type path for this class", siteOf(program, layout.origin));
+            if (role !== null) {
+                if (link !== null) return providers.classProblem(program, selection, this.types.at(i), "Runtime type already has a provider");
+                if (role === "pointer.Pointer") appendRow(this.native, "core::ptr::NonNull");
+                else if (role === "thread.handle") appendRow(this.native, "std::thread::JoinHandle");
+                else if (role === "io.endpoint" && !endpoint) {
+                    endpoint = true;
+                    appendRow(this.native, "IoEndpoint");
+                } else if (role === "io.lease" && !lease) {
+                    lease = true;
+                    appendRow(this.native, "IoPayload");
+                } else return providers.classProblem(program, selection, this.types.at(i), concat("Duplicate or unavailable Rust runtime type ", role));
+                continue;
+            }
+            if (link === null) {
+                return providers.classProblem(program, selection, this.types.at(i), "Expected exactly one native type path for this class");
+            }
+            if (!validPath(link.path)) {
+                return new Refusal("RUST_LINK", "Invalid native type path for this class", siteOf(program, layout.origin));
             }
             if (!members(program, layout, id, fields)) {
-                return new Refusal("RUST_LINK", "Invalid native field name or repeated mapping", siteOf(program, layout.origin));
+                return providers.classProblem(program, selection, this.types.at(i), "Invalid native field name or repeated mapping");
             }
             appendRow(this.native, link.path);
         }
-        return null;
+        return payloads(program, providers, classes);
     }
 
     path(i: uint32): string { return rowAt(this.native, i); }
@@ -171,6 +213,15 @@ function members(program: Program, layout: ClassLayout, id: string, fields: List
             const field = rowAt(fields, j);
             if (field.owner !== id || field.source !== source) continue;
             if (mapped) return false;
+            const type = program.field(program.at(layout.fields, i)).type;
+            if (field.storage === "usize" || field.storage === "isize") {
+                const domain = program.types.kind(type).domain();
+                if (domain === null || !domain.same(field.storage === "usize" ? domainUInt64 : domainInt64)) return false;
+            } else if (field.storage !== "direct") {
+                if (field.storage !== "raw-result" && field.storage !== "raw-constant") return false;
+                const payload = optionalPayload(program, type);
+                if (payload === null || !pointerClass(program, payload)) return false;
+            }
             name = field.native;
             mapped = true;
         }

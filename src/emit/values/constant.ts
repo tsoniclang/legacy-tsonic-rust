@@ -15,14 +15,15 @@ import { plain } from "../adapters/plain.js";
 import { literalPattern } from "./pattern.js";
 import { PatternConstant, CallableConstant, AbsentConstant, AggregateConstant, FilledConstant, type Constant, type ConstantId, ScalarConstant, TextConstant } from "@core/storage/constant";
 import { is, type borrow, type mut, type uint32 } from "@platform/core";
-import { kindArray, kindBoolean, kindList, kindUnion } from "@types/domains/domains";
+import { kindArray, kindChar, kindBoolean, kindList, kindUnion } from "@types/domains/domains";
 import type { TypeId } from "@types/rows/type-rows";
 import { pack } from "./arm.js";
 import { nullable } from "../../layout/union.js";
-import { fieldName, identity, structPath } from "../../layout/class.js";
+import { initializer } from "../types/packing.js";
+import { identity } from "../../layout/class.js";
 import { scalarType } from "../../layout/shape.js";
 import { type Expression, Filled, Initializer, ObjectValue, Optional, TextValue, Vector } from "../../tree/expression.js";
-import { Literal } from "../../tree/literal.js";
+import { smallLiteral, Literal } from "../../tree/literal.js";
 import type { Tree } from "../../tree/tree.js";
 
 export function constant(tree: mut<Tree>, forms: Forms, id: ConstantId): Id<Expression> | null {
@@ -37,7 +38,7 @@ export function constant(tree: mut<Tree>, forms: Forms, id: ConstantId): Id<Expr
     if (!is<ScalarConstant>(row)) return null;
     const type = scalarType(row.value.kind);
     if (type === null) return null;
-    return tree.expressions.add(new Literal(type, row.value.bits.high, row.value.bits.low));
+    return tree.expressions.add(new Literal(type, row.value.bits));
 }
 
 function aggregate(tree: mut<Tree>, forms: Forms, row: AggregateConstant): Id<Expression> | null {
@@ -59,14 +60,17 @@ function aggregate(tree: mut<Tree>, forms: Forms, row: AggregateConstant): Id<Ex
         const value = constant(tree, forms, program.at(row.components, i));
         if (value === null) return null;
         if (sequence) values.append(value);
-        else fields.append(tree.initializers.add(new Initializer(fieldName(program, forms.layout.fields, row.type, i), value)));
+        else {
+            const field = initializer(tree, forms, row.type, i, value);
+            fields.append(tree.initializers.add(field));
+        }
     }
     if (sequence) {
         const items = tree.expressions.run(values);
         return tree.expressions.add(new Vector(items, fixed));
     }
     const parts = tree.initializers.run(fields);
-    return tree.expressions.add(new ObjectValue(structPath(row.type), parts, identity(program, row.type)));
+    return tree.expressions.add(new ObjectValue(forms.layout.structs.path(row.type), parts, identity(program, row.type)));
 }
 
 // Keep the sparse representation. A very large extent does not grow the source.
@@ -75,10 +79,10 @@ export function zeros(tree: mut<Tree>, forms: Forms, type: TypeId, row: FilledCo
     if (program.types.kind(type).same(kindUnion) && nullable(program, type)) return tree.expressions.add(new Optional(null));
     const kind = program.types.kind(type);
     if (!kind.same(kindArray)) {
-        if (!kind.numeric() && !kind.same(kindBoolean)) return null;
+        if (!kind.numeric() && !kind.same(kindChar) && !kind.same(kindBoolean)) return null;
         const scalar = scalarType(kind);
         if (scalar === null) return null;
-        return tree.expressions.add(new Literal(scalar, 0, 0));
+        return tree.expressions.add(smallLiteral(scalar, 0));
     }
     const count = program.types.size(program.types.extent(type));
     if (count === null) return null;
@@ -134,7 +138,8 @@ function store(tree: mut<Tree>, forms: Forms, id: ConstantId, slot: Storage): St
     for (let j = start; j < tree.expressions.count(); j += 1) {
         const expression = tree.expressions.row(j);
         if (is<Builtin>(expression) && expression.path === "tsonic_runtime::Block::new") lazy = true;
-        if (is<PatternValue | FunctionValue>(expression) || (is<Vector>(expression) && !expression.fixed)) lazy = true;
+        if (is<FunctionValue>(expression) && !expression.form.pointer) lazy = true;
+        if (is<PatternValue>(expression) || (is<Vector>(expression) && !expression.fixed)) lazy = true;
     }
     const item = new StaticValue(slot.index, slot.type, value, lazy, slot.fixed);
     tree.items.add(item);

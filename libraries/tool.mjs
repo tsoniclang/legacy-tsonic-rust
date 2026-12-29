@@ -93,6 +93,13 @@ function run(folder, command, args, inspect = false, architecture = null) {
     });
 }
 
+export function toolVersion(folder, name) {
+    if (name !== "rustc" && name !== "cargo" && name !== "rustdoc") return "";
+    const program = name === "rustc" ? process.env.RUSTC || name : name;
+    try { return run(folder, program, ["-V"]).trim(); }
+    catch { return ""; }
+}
+
 function digest(value) {
     return createHash("sha256").update(value).digest("hex");
 }
@@ -128,7 +135,7 @@ function sources(root, state) {
     }
 }
 
-function snapshot(graph, selected, compiler, target) {
+function snapshot(root, graph, selected, compiler, target) {
     const state = { files: new Map(), reusable: true };
     const lock = join(graph.workspace_root, "Cargo.lock");
     const locked = readFileSync(lock);
@@ -161,7 +168,7 @@ function snapshot(graph, selected, compiler, target) {
         const path = join(home, name);
         if (existsSync(path)) state.files.set(path, digest(readFileSync(path)));
     }
-    for (let dir = graph.workspace_root; ; dir = dirname(dir)) {
+    for (let dir = root; ; dir = dirname(dir)) {
         for (const file of ["config", "config.toml"]) {
             const path = join(dir, ".cargo", file);
             if (existsSync(path)) state.files.set(path, digest(readFileSync(path)));
@@ -193,7 +200,7 @@ function inspect(folder, alias, compiler, target) {
     const graph = metadata(folder, target);
     const selected = resolveEdge(graph, folder, alias);
     const { pkg, lib, features } = selected;
-    const before = snapshot(graph, selected, compiler, target);
+    const before = snapshot(folder, graph, selected, compiler, target);
     const base = join(folder, "target/tsonic/read", before.key);
     const cache = join(base, "signature-private.json");
     let text;
@@ -204,7 +211,7 @@ function inspect(folder, alias, compiler, target) {
         run(folder, "cargo", ["rustdoc", ...intermediates(folder, graph, compiler, target), "--locked", "--offline", "--package", pkg.id, "--lib",
             ...graph.workspace_members.includes(pkg.id) ? featureArgs(features) : [], "--target", target, "--target-dir", work, "--", "-Z", "unstable-options", "--document-private-items", "--document-hidden-items", "--output-format", "json"], true);
         text = readFileSync(join(work, target, "doc", lib.name + ".json"), "utf8");
-        const after = snapshot(metadata(folder, target), selected, compiler, target);
+        const after = snapshot(folder, metadata(folder, target), selected, compiler, target);
         if (after.key !== before.key) throw Error("Dependency inputs changed during documentation inspection");
         if (before.reusable && after.reusable) {
             JSON.parse(text);
@@ -375,7 +382,7 @@ function probeManifest(folder, pkg, base) {
     return stringify(probe);
 }
 
-// Pairs of generated module identifiers and paths returned by plan.native.
+// Each generated module identifier is paired with its explicit Rust source path.
 export function application(folder, modules) {
     try {
         folder = realpathSync(folder);

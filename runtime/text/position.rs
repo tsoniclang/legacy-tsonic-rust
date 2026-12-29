@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use crate::{Failure, Text, fault, list, needle::Needle};
 
 // Only this module constructs positions. The offset is a UTF-8 boundary in
@@ -61,6 +63,12 @@ pub fn previous(pos: &Position) -> Option<Position> {
 #[inline]
 pub fn code(pos: &Position) -> Option<u32> { pos.text[pos.byte..].chars().next().map(u32::from) }
 
+pub fn at8(text: &Text, offset: u32) -> Option<Position> {
+    text.is_char_boundary(offset as usize).then(|| position(text, offset as usize))
+}
+pub fn offset8(text: &Text, pos: &Position, site: &'static str) -> Result<u32, Failure> {
+    checked(text, pos, site).map(list::count)
+}
 pub fn offset16(text: &Text, pos: &Position, site: &'static str) -> Result<u32, Failure> {
     let byte = checked(text, pos, site)?;
     Ok(list::count(text[..byte].encode_utf16().count()))
@@ -78,25 +86,25 @@ pub fn at16(text: &Text, offset: u32) -> Option<Position> {
 #[inline]
 pub fn tail(text: &Text, from: &Position, site: &'static str) -> Result<Text, Failure> {
     let first = checked(text, from, site)?;
-    Ok(Text::from(&text[first..]))
+    Ok(text.part(first..text.len()))
 }
 
 #[inline]
 pub fn slice(text: &Text, from: &Position, to: &Position, site: &'static str) -> Result<Text, Failure> {
-    slice_view(text, from, to, site).map(Text::from)
+    bounds(text, from, to, site).map(|bytes| text.part(bytes))
 }
 
 #[inline]
 pub fn slice_byte_count(text: &Text, from: &Position, to: &Position, site: &'static str) -> Result<u32, Failure> {
-    slice_view(text, from, to, site).map(|part| list::count(part.len()))
+    bounds(text, from, to, site).map(|bytes| list::count(bytes.len()))
 }
 
 #[inline]
-fn slice_view<'a>(text: &'a Text, from: &Position, to: &Position, site: &'static str) -> Result<&'a str, Failure> {
+fn bounds(text: &Text, from: &Position, to: &Position, site: &'static str) -> Result<std::ops::Range<usize>, Failure> {
     let first = checked(text, from, site)?;
     let last = checked(text, to, site)?;
     if first > last { return Err(fault::wrongorder(site)); }
-    Ok(&text[first..last])
+    Ok(first..last)
 }
 
 #[cfg(test)]
@@ -175,29 +183,12 @@ fn measured_slice_validates_both_positions() {
     assert!(bytes(start(&a), end(&b)).is_err());
 }
 
-// Generated only for nonescaping searches on the same immutable text.
-#[inline]
-pub fn find_offset(text: &Text, needle: impl Needle) -> Option<usize> {
-    Needle::first_in(text, needle)
-}
-
-#[inline]
-pub fn slice_offsets(text: &Text, from: &usize, to: &usize, site: &'static str) -> Result<Text, Failure> {
-    if from > to { return Err(fault::wrongorder(site)); }
-    Ok(Text::from(&text[*from..*to]))
-}
-
-#[inline]
-pub fn offset_byte_count(_: &Text, from: &usize, to: &usize, site: &'static str) -> Result<u32, Failure> {
-    to.checked_sub(*from).map(list::count).ok_or_else(|| fault::wrongorder(site))
-}
-
 #[test]
 fn common_origin_does_not_guarantee_order() {
     let text = Text::literal("}π{");
-    let left = find_offset(&text, &Text::literal("{")).unwrap();
-    let right = find_offset(&text, &Text::literal("}")).unwrap();
-    assert!(offset_byte_count(&text, &left, &right, "slice").is_err());
-    assert!(slice_offsets(&text, &left, &right, "slice").is_err());
-    assert_eq!(offset_byte_count(&text, &right, &left, "slice").unwrap(), 3);
+    let left = find(&text, &Text::literal("{")).unwrap();
+    let right = find(&text, &Text::literal("}")).unwrap();
+    assert!(slice_byte_count(&text, &left, &right, "slice").is_err());
+    assert!(slice(&text, &left, &right, "slice").is_err());
+    assert_eq!(slice_byte_count(&text, &right, &left, "slice").unwrap(), 3);
 }

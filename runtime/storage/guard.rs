@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 // An unwinding native panic is terminal even in a debug build. Keep the
 // guard outside the native stack so Rust drops native locals first.
 pub fn native<T>(call: impl FnOnce() -> T) -> T {
@@ -12,59 +14,61 @@ pub fn native<T>(call: impl FnOnce() -> T) -> T {
 }
 
 use crate::{Failure, task::{Delivery::{self, Closed, Delivered}, closing}};
-use std::{future::{Future, poll_fn}, mem::ManuallyDrop, pin::{Pin, pin}, task::Poll};
+use std::{future::{Future, poll_fn}, pin::{Pin, pin}, task::Poll};
 
-struct Guarded<F>(ManuallyDrop<F>);
+// Only owned foreign resources use this representation. A borrowed
+// call sees the very same object. An owned call takes the field back.
+#[repr(transparent)]
+pub struct Native<T>(pub T);
 
-impl<F> Drop for Guarded<F> {
+impl<T> crate::Release for Native<T> {
+    fn release(self) { native(|| drop(self.0)) }
+}
+
+impl<T> std::ops::Deref for Native<T> {
+    type Target = T;
+    fn deref(&self) -> &T { &self.0 }
+}
+
+impl<T> std::ops::DerefMut for Native<T> {
+    fn deref_mut(&mut self) -> &mut T { &mut self.0 }
+}
+
+// Field order also protects destruction of a future before its first poll.
+// Moving both fields together into parts preserves the guard until the
+// pinned future has been dropped.
+struct AbortOnUnwind;
+
+impl Drop for AbortOnUnwind {
     fn drop(&mut self) {
-        // Drop in place exactly once under the same panic policy as poll.
-        native(|| unsafe { ManuallyDrop::drop(&mut self.0) });
+        if std::thread::panicking() { std::process::abort(); }
     }
 }
 
-// The adapter owns deregistration and its failure. Never poll a native
-// future with the close context. Keep the raw output until its delivery.
+struct Guarded<F>(F, AbortOnUnwind);
+
+impl<F> Guarded<F> {
+    fn parts(self) -> (F, AbortOnUnwind) { (self.0, self.1) }
+}
+
+// A close poll runs the adapter, never the native future. The pinned
+// binding is destroyed before the guard on completion and cancellation.
 pub fn native_future<F: Future>(
     future: F, close: impl FnOnce(Pin<&mut F>) -> Result<(), Failure>,
 ) -> impl Future<Output = Delivery<F::Output>> {
-    let guard = Guarded(ManuallyDrop::new(future));
+    let guard = Guarded(future, AbortOnUnwind);
     async move {
-        let mut guard = pin!(guard);
+        let (future, _guard) = guard.parts();
+        let mut inner = pin!(future);
         let mut close = Some(close);
         poll_fn(|cx| {
-            // Guarded drops its pinned field in place and never moves it.
-            let inner = unsafe { guard.as_mut().map_unchecked_mut(|wrapper| &mut *wrapper.0) };
             if closing(cx) {
                 let close = close.take().unwrap();
-                Poll::Ready(Closed(native(|| close(inner))))
+                Poll::Ready(Closed(native(|| close(inner.as_mut()))))
             } else {
-                native(|| inner.poll(cx)).map(Delivered)
+                native(|| inner.as_mut().poll(cx)).map(Delivered)
             }
         }).await
-    }
-}
-
-pub fn native_iterator<I, T>(
-    iterator: I, convert: fn(I::Item) -> T, end: fn(T) -> Result<(), Failure>,
-    close: fn(&mut I) -> Result<(), Failure>,
-) -> crate::sequence::Sequence<T>
-where I: Iterator + 'static, T: 'static {
-    let mut guard = Guarded(ManuallyDrop::new(iterator));
-    // The producer owns the iterator. Items stays in the frame. Both
-    // suspension sites run the same adapter synchronously on close.
-    unsafe {
-        crate::sequence::sequence(move |items| async move {
-            let mut next = items.start().await;
-            loop {
-                if let Closed(mut result) = next {
-                    crate::remember(&mut result, native(|| close(&mut guard.0)));
-                    return Closed(result);
-                }
-                let Some(value) = native(|| guard.0.next()) else { return Delivered(()) };
-                next = items.give(native(|| convert(value)), end).await;
-            }
-        })
     }
 }
 
@@ -113,25 +117,27 @@ mod tests {
     }
 
     #[test]
-    fn iterator_steps_only_when_requested_and_closes_even_unopened() {
-        for requested in [true, false] {
-            let count = Rc::new(Cell::new(0));
-            let steps = count.clone();
-            let iter = (0..10).inspect(move |_| steps.set(steps.get() + 1));
-            let sequence = native_iterator(iter, |item| item + 5, |_| Ok(()), |_| Err(fault::bounds("close")));
-            assert_eq!(count.get(), 0);
-            let rest = if requested {
-                let crate::sequence::Advance::Item(rest, 5) = sequence.next() else { panic!() };
-                rest
-            } else { sequence };
-            assert_eq!(rest.close().unwrap_err().place(), "close");
-            assert_eq!(count.get(), i32::from(requested));
-        }
-    }
-
-    #[test]
     fn ordinary_errors_cross_the_boundary() {
         assert_eq!(native(|| Err::<(), i32>(3)), Err(3));
         assert_eq!(native(|| String::from("ok")), "ok");
+    }
+}
+
+#[cfg(test)]
+mod owners {
+    use crate::{Native, Release};
+    use std::cell::RefCell;
+
+    struct Row<'a>(usize, &'a RefCell<Vec<usize>>);
+    impl Drop for Row<'_> {
+        fn drop(&mut self) { self.1.borrow_mut().push(self.0); }
+    }
+
+    #[test]
+    fn release_returns_native_rows_once_in_reverse_order() {
+        let ends = RefCell::new(Vec::new());
+        let rows: Vec<_> = (0..5).map(|i| Native(Row(i, &ends))).collect();
+        rows.release();
+        assert_eq!(*ends.borrow(), [4, 3, 2, 1, 0]);
     }
 }
